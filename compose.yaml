@@ -1,0 +1,190 @@
+name: industrial-iot-monitoring-platform
+
+# Start everything:   docker compose up -d --build
+# Host ports bind to 127.0.0.1 by default (see .env.example to change them).
+# MQTT (1883) and Modbus TCP (1502) stay on the internal Docker network.
+
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  # One-shot job: generate local credentials into a named volume (never in Git).
+  secrets-init:
+    image: python:3.12-slim
+    command: ["python", "/scripts/generate_secrets.py"]
+    volumes:
+      - local-secrets:/secrets
+      - ./infrastructure/secrets/generate_secrets.py:/scripts/generate_secrets.py:ro
+    restart: "no"
+    logging: *default-logging
+
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    entrypoint: ["/bin/sh", "/mosquitto/config/entrypoint.sh"]
+    volumes:
+      - ./infrastructure/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./infrastructure/mosquitto/acl:/mosquitto/config/acl:ro
+      - ./infrastructure/mosquitto/entrypoint.sh:/mosquitto/config/entrypoint.sh:ro
+      - mosquitto-data:/mosquitto/data
+      - local-secrets:/run/local-secrets:ro
+    depends_on:
+      secrets-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    mem_limit: 64m
+    logging: *default-logging
+
+  device-simulator:
+    build: { context: ./simulator, target: runtime }
+    environment:
+      SITE_ID: ${SITE_ID:-site01}
+      MODBUS_PORT: 1502
+      MQTT_HOST: mosquitto
+      MQTT_USERNAME: simulator
+      MQTT_PASSWORD_FILE: /run/local-secrets/mqtt_simulator_password
+      SIM_SPEED: ${SIM_SPEED:-1.0}
+      SIM_SEED: ${SIM_SEED:-42}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - local-secrets:/run/local-secrets:ro
+    depends_on:
+      mosquitto: { condition: service_healthy }
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *default-logging
+
+  iot-gateway:
+    build: { context: ./gateway, target: runtime }
+    environment:
+      SITE_ID: ${SITE_ID:-site01}
+      GATEWAY_ID: gateway01
+      MODBUS_HOST: device-simulator
+      MODBUS_PORT: 1502
+      POLL_INTERVAL_S: ${POLL_INTERVAL_S:-2.0}
+      MQTT_HOST: mosquitto
+      MQTT_USERNAME: gateway
+      MQTT_PASSWORD_FILE: /run/local-secrets/mqtt_gateway_password
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - local-secrets:/run/local-secrets:ro
+    depends_on:
+      mosquitto: { condition: service_healthy }
+      device-simulator: { condition: service_started }
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *default-logging
+
+  backend-api:
+    build: { context: ./backend, target: runtime }
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      Mqtt__Host: mosquitto
+      Mqtt__Port: 1883
+      Mqtt__Username: backend
+      Mqtt__PasswordFile: /run/local-secrets/mqtt_backend_password
+      Mqtt__SiteId: ${SITE_ID:-site01}
+      Database__Path: /data/industrial-monitoring.db
+      Monitoring__StaleAfterSeconds: ${STALE_AFTER_SECONDS:-10}
+      Monitoring__TelemetryRetentionHours: ${TELEMETRY_RETENTION_HOURS:-24}
+    volumes:
+      - backend-data:/data
+      - local-secrets:/run/local-secrets:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${BACKEND_PORT:-8080}:8080"
+    depends_on:
+      mosquitto: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *default-logging
+
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9091}:9090"
+    depends_on:
+      backend-api: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/local-secrets/grafana_admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/industrial-overview.json
+      GF_SERVER_ROOT_URL: http://localhost:${GRAFANA_PORT:-3101}/
+    volumes:
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+      - local-secrets:/run/local-secrets:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3101}:3000"
+    depends_on:
+      secrets-init: { condition: service_completed_successfully }
+      prometheus: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *default-logging
+
+  frontend:
+    build: { context: ./frontend, target: runtime }
+    environment:
+      GRAFANA_URL: http://localhost:${GRAFANA_PORT:-3101}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${FRONTEND_PORT:-3100}:8080"
+    depends_on:
+      backend-api: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    mem_limit: 64m
+    logging: *default-logging
+
+volumes:
+  local-secrets:
+  mosquitto-data:
+  backend-data:
+  prometheus-data:
+  grafana-data:

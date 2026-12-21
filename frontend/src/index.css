@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  --color-panel: #111a2e;
+  --color-panel-2: #0d1526;
+  --color-edge: #1f2a44;
+  --color-ok: #34d399;
+  --color-warn: #fbbf24;
+  --color-crit: #f87171;
+  --color-info: #60a5fa;
+}
+
+html, body, #root { height: 100%; }
+body { @apply bg-slate-950 text-slate-200 antialiased; font-feature-settings: "tnum" 1; }
+.num { font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--color-info); outline-offset: 2px; }

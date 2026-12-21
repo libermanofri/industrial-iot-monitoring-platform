@@ -1,0 +1,4 @@
+# Keep LF everywhere: shell scripts and container entrypoints break with CRLF,
+# whatever core.autocrlf the cloning machine uses.
+* text=auto eol=lf
+*.png binary

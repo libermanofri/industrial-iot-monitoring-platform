@@ -1,0 +1,17 @@
+# Least-privilege topic access per service account.
+user gateway
+topic write industrial/+/+/telemetry
+topic write industrial/+/+/status
+topic write industrial/+/+/availability
+
+user simulator
+topic read industrial/+/simulator/commands
+topic write industrial/+/simulator/state
+
+user backend
+topic read industrial/#
+topic write industrial/+/simulator/commands
+
+# read-only account for diagnostics and smoke tests
+user monitor
+topic read industrial/#

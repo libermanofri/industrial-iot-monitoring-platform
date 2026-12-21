@@ -1,0 +1,28 @@
+# local configuration and secrets
+.env
+*.secret
+secrets/
+!infrastructure/secrets/
+
+# build output
+**/bin/
+**/obj/
+**/TestResults/
+frontend/node_modules/
+frontend/dist/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# data
+*.db
+*.db-shm
+*.db-wal
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
