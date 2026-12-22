@@ -3,7 +3,7 @@
 # Usage: ./scripts/smoke-test.sh          (stack must be running: docker compose up -d --build)
 source "$(dirname "$0")/lib.sh"
 
-SERVICES=(mosquitto device-simulator iot-gateway backend-api prometheus grafana frontend)
+SERVICES=(mosquitto device-simulator iot-gateway backend-api prometheus alertmanager grafana frontend)
 
 info "1. Containers are running and healthy"
 for s in "${SERVICES[@]}"; do
@@ -44,6 +44,16 @@ check "Swagger/OpenAPI document available" py_true "'/api/overview' in d['paths'
 info "8. Prometheus scrapes the backend"
 wait_until "backend-api target is up" 30 py_true "any(t['labels']['job']=='backend-api' and t['health']=='up' for t in d['data']['activeTargets'])" "$PROM/api/v1/targets"
 check "industrial_device_online sums to 6" py_true "float(d['data']['result'][0]['value'][1]) == 6" "$PROM/api/v1/query?query=sum(industrial_device_online)"
+
+info "8b. Prometheus alerting rules and Alertmanager"
+check "alerting rules loaded and healthy (12 rules)" py_true \
+  "sum(len(g['rules']) for g in d['data']['groups']) == 12 and all(r['health']=='ok' for g in d['data']['groups'] for r in g['rules'])" "$PROM/api/v1/rules"
+check "Prometheus is connected to Alertmanager" py_true "len(d['data']['activeAlertmanagers']) == 1" "$PROM/api/v1/alertmanagers"
+check "Alertmanager ready" curl -fsS --max-time 5 "$ALERTMANAGER/-/ready"
+check "no platform alert firing in a healthy stack" py_true \
+  "not [a for a in d['data']['alerts'] if a['state']=='firing' and a['labels'].get('layer')=='platform']" "$PROM/api/v1/alerts"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"alerts":[]}' "$API/api/integrations/alertmanager")
+check "webhook rejects requests without the bearer token (HTTP $code)" test "$code" = 401
 
 info "9. Grafana is provisioned automatically"
 check "Grafana healthy" py_true "d['database'] == 'ok'" "$GRAFANA/api/health"

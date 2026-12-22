@@ -9,6 +9,7 @@ if [[ -f .env ]]; then set -a; source .env; set +a; fi
 API="http://localhost:${BACKEND_PORT:-8080}"
 PROM="http://localhost:${PROMETHEUS_PORT:-9091}"
 GRAFANA="http://localhost:${GRAFANA_PORT:-3101}"
+ALERTMANAGER="http://localhost:${ALERTMANAGER_PORT:-9094}"
 FRONTEND="http://localhost:${FRONTEND_PORT:-3100}"
 
 if [[ -t 1 ]]; then G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else G=""; R=""; Y=""; B=""; N=""; fi

@@ -10,7 +10,7 @@ from pathlib import Path
 target = Path(os.getenv("SECRETS_DIR", "/secrets"))
 target.mkdir(parents=True, exist_ok=True)
 names = ["grafana_admin_password", "mqtt_gateway_password", "mqtt_backend_password",
-         "mqtt_simulator_password", "mqtt_monitor_password"]
+         "mqtt_simulator_password", "mqtt_monitor_password", "alertmanager_webhook_token"]
 for name in names:
     path = target / name
     if path.exists() and path.read_text().strip():

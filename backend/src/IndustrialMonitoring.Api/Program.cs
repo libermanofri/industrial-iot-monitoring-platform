@@ -28,6 +28,7 @@ builder.Services.Configure<MqttOptions>(builder.Configuration.GetSection(MqttOpt
 builder.Services.Configure<DatabaseOptions>(builder.Configuration.GetSection(DatabaseOptions.Section));
 builder.Services.Configure<MonitoringOptions>(builder.Configuration.GetSection(MonitoringOptions.Section));
 builder.Services.Configure<AlertRuleOptions>(builder.Configuration.GetSection(AlertRuleOptions.Section));
+builder.Services.Configure<AlertmanagerOptions>(builder.Configuration.GetSection(AlertmanagerOptions.Section));
 
 // ---- Persistence: EF Core + SQLite (file in a Docker volume)
 var dbPath = builder.Configuration.GetValue<string>("Database:Path") ?? "industrial-monitoring.db";
@@ -41,6 +42,7 @@ builder.Services.AddSingleton<DeviceStateStore>();
 builder.Services.AddSingleton<SiteStatusStore>();
 builder.Services.AddSingleton<AlertManager>();
 builder.Services.AddSingleton<SimulationService>();
+builder.Services.AddSingleton<AlertmanagerWebhookProcessor>();
 builder.Services.AddSingleton<MqttConnectionService>();
 builder.Services.AddSingleton<IMqttPublisher>(sp => sp.GetRequiredService<MqttConnectionService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MqttConnectionService>());

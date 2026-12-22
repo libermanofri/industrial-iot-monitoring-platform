@@ -1,0 +1,91 @@
+# Unit tests for the Prometheus alerting rules: promtool test rules
+# Series use the exact label shapes the backend exports (e.g. lowercase severity).
+rule_files:
+  - ../../infrastructure/prometheus/rules/industrial-alerts.yml
+
+evaluation_interval: 5s
+
+tests:
+  - name: critical site alerts are forwarded after 15 s
+    interval: 5s
+    input_series:
+      - series: 'industrial_active_alerts{job="backend-api",severity="critical"}'
+        values: '0 0 2x12'
+      - series: 'industrial_active_alerts{job="backend-api",severity="warning"}'
+        values: '3x14'
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: SiteCriticalAlertsOpen
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: SiteCriticalAlertsOpen
+        exp_alerts:
+          - exp_labels: { job: backend-api, severity: critical, layer: site }
+            exp_annotations:
+              summary: "2 critical site alert(s) open in the backend alert engine"
+              description: "Open the dashboard Alerts page for details, acknowledgement and incident correlation."
+      - eval_time: 60s
+        alertname: SiteWarningsUnresolved   # only after 10 minutes
+        exp_alerts: []
+
+  - name: an offline device fires after 30 s, a recovered one stops
+    interval: 5s
+    input_series:
+      - series: 'industrial_device_online{device_id="sensor01",device_type="environmental_sensor",job="backend-api"}'
+        values: '1 1 0x10 1x5'
+      - series: 'industrial_device_online{device_id="ups01",device_type="ups",job="backend-api"}'
+        values: '1x17'
+    alert_rule_test:
+      - eval_time: 25s
+        alertname: DeviceOffline
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: DeviceOffline
+        exp_alerts:
+          - exp_labels: { device_id: sensor01, device_type: environmental_sensor, job: backend-api, severity: warning, layer: devices }
+            exp_annotations:
+              summary: "sensor01 (environmental_sensor) is not delivering telemetry"
+              description: "The backend raised a TelemetryMissing alert for this device; see the Alerts page."
+      - eval_time: 80s
+        alertname: DeviceOffline
+        exp_alerts: []
+
+  - name: backend down and gateway offline
+    interval: 5s
+    input_series:
+      - series: 'up{job="backend-api",instance="backend-api:8080"}'
+        values: '1 1 0x10'
+      - series: 'industrial_gateway_online{gateway_id="gateway01",job="backend-api"}'
+        values: '1 0x10'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: BackendApiDown
+        exp_alerts:
+          - exp_labels: { job: backend-api, instance: "backend-api:8080", severity: critical, layer: platform }
+            exp_annotations:
+              summary: "Backend API is not answering Prometheus scrapes"
+              description: "No metrics from backend-api for 30 s. Site alerts are not being evaluated."
+      - eval_time: 45s
+        alertname: IotGatewayOffline
+        exp_alerts:
+          - exp_labels: { gateway_id: gateway01, job: backend-api, severity: critical, layer: platform }
+            exp_annotations:
+              summary: "IoT gateway gateway01 is offline"
+              description: "The gateway's MQTT availability (Last Will) reports offline: no field device is being polled."
+
+  - name: telemetry stall needs a flat counter for 1 min plus 1 min pending
+    interval: 5s
+    input_series:
+      - series: 'industrial_telemetry_messages_total{device_type="ups",job="backend-api"}'
+        values: '0+5x24 120x40'   # 2 min of traffic, then nothing
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: TelemetryPipelineStalled
+        exp_alerts: []
+      - eval_time: 4m30s
+        alertname: TelemetryPipelineStalled
+        exp_alerts:
+          - exp_labels: { severity: critical, layer: platform }
+            exp_annotations:
+              summary: "No telemetry accepted by the backend for over a minute"
+              description: "The backend is up but the gateway -> MQTT -> backend pipeline delivers nothing."

@@ -7,7 +7,7 @@ A containerised, end-to-end monitoring platform for a **critical-infrastructure 
 ![React dashboard during a generator start failure](docs/screenshots/overview-incident.png)
 
 ## Contents
-[Problem](#problem-statement) · [Architecture](#architecture) · [Stack](#technology-stack) · [Quick start](#installation-and-startup) · [URLs](#dashboard-access) · [Devices & registers](#device-inventory) · [MQTT](#mqtt-topic-structure) · [API](#rest-api) · [Scenarios](#simulation-scenarios) · [Testing](#testing) · [Troubleshooting](#troubleshooting) · [Design](#design-decisions) · [Security](#security-considerations) · [Limitations](#current-limitations) · [Future](#future-improvements)
+[Problem](#problem-statement) · [Architecture](#architecture) · [Stack](#technology-stack) · [Quick start](#installation-and-startup) · [URLs](#dashboard-access) · [Devices & registers](#device-inventory) · [MQTT](#mqtt-topic-structure) · [API](#rest-api) · [Alerting](#alerting-two-layers) · [Scenarios](#simulation-scenarios) · [Testing](#testing) · [Troubleshooting](#troubleshooting) · [Design](#design-decisions) · [Security](#security-considerations) · [Limitations](#current-limitations) · [Future](#future-improvements)
 
 ## Problem statement
 
@@ -37,12 +37,14 @@ flowchart LR
     API -- "simulation commands" --> MQ
     MQ -- "commands" --> SIM
     API --- DB[("SQLite")]
-    PROM["Prometheus"] -- "scrape /metrics 5 s" --> API
+    PROM["Prometheus<br/>12 alert rules"] -- "scrape /metrics 5 s" --> API
+    PROM -- "firing / resolved" --> AM["Alertmanager<br/>group · inhibit"]
+    AM -- "webhook (Bearer token)" --> API
     GRAF["Grafana"] --> PROM
     UI["React + nginx"] -- "/api" --> API
 ```
 
-**Data flow:** the simulator's physics model updates input registers. The gateway reads them (FC04), decodes and scales them, and publishes JSON to `industrial/site01/{device}/telemetry` with QoS 1. The backend validates, de-duplicates and stores each message, updates the live device state and metrics, and evaluates alert rules. The React UI polls the REST API, and Prometheus scrapes `/metrics` for Grafana. Simulation commands go the other way (REST → MQTT → simulator) and change the **physical model**, never the telemetry.
+**Data flow:** the simulator's physics model updates input registers. The gateway reads them (FC04), decodes and scales them, and publishes JSON to `industrial/site01/{device}/telemetry` with QoS 1. The backend validates, de-duplicates and stores each message, updates the live device state and metrics, and evaluates alert rules. The React UI polls the REST API, and Prometheus scrapes `/metrics` for Grafana. Prometheus also evaluates alert rules for the health of the pipeline itself; Alertmanager groups and inhibits them and delivers them to the backend event log. Simulation commands go the other way (REST → MQTT → simulator) and change the **physical model**, never the telemetry.
 
 Details: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
@@ -55,7 +57,7 @@ Details: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 | Broker | Eclipse Mosquitto 2.0.20 (auth + ACLs + persistence) |
 | Backend | C# 14 / .NET 10, ASP.NET Core Web API, MQTTnet 5.2, EF Core 10 + SQLite, Microsoft.AspNetCore.OpenApi + Swagger UI, prometheus-net 8.2.1 |
 | Tests | pytest 9.2, xUnit 2.9.3, bash/curl end-to-end scripts |
-| Monitoring | Prometheus 2.51.0, Grafana 10.4.2 (provisioned) |
+| Monitoring | Prometheus 2.51.0 (+ alerting rules, promtool-tested), Alertmanager 0.27.0, Grafana 10.4.2 (provisioned) |
 | Frontend | React 19, TypeScript 5.9, Vite 8, Tailwind CSS 4, Recharts 3, nginx 1.27 |
 | Infrastructure | Docker, Docker Compose v2, multi-stage builds, named volumes, health checks |
 
@@ -89,14 +91,15 @@ docker compose down -v               # remove everything incl. history and crede
 | Backend Swagger UI | http://localhost:8080/swagger | none |
 | OpenAPI document | http://localhost:8080/openapi/v1.json | |
 | Backend metrics | http://localhost:8080/metrics | |
-| Prometheus | http://localhost:9091 | |
+| Prometheus (alerts: `/alerts`) | http://localhost:9091 | |
+| Alertmanager | http://localhost:9094 | |
 
 ```bash
 # Grafana admin password (generated on first start, stored in the local-secrets volume)
 docker compose exec grafana cat /run/local-secrets/grafana_admin_password
 ```
 
-Ports are configurable in `.env`. Prometheus defaults to **9091** because 9090 is commonly taken by another local Prometheus.
+Ports are configurable in `.env`. Prometheus defaults to **9091** and Alertmanager to **9094**, because 9090 and 9093 are commonly taken by another local monitoring stack.
 
 ## Screenshots
 
@@ -107,6 +110,7 @@ Captured from the running stack with headless Chromium (Playwright), during a `g
 | ![Overview, normal operation](docs/screenshots/overview-normal.png) **Overview**: normal operation; the charts show earlier test scenarios and a gap during a stack restart | ![Active alerts](docs/screenshots/alerts-active.png) **Active alerts**: escalated battery alert, acknowledged mains failure that stays open |
 | ![Incidents](docs/screenshots/incidents.png) **Incidents**: correlated power, cooling and communication incidents with durations | ![Device offline](docs/screenshots/devices-offline.png) **Devices**: communication loss; last known values are explicitly marked as not current |
 | ![Simulation control](docs/screenshots/simulation.png) **Simulation Control**: scenarios, current state, last command result | ![Grafana](docs/screenshots/grafana.png) **Grafana**: provisioned dashboard during the outage |
+| ![Prometheus alerts](docs/screenshots/prometheus-alerts.png) **Prometheus**: alert rules during a `sensor01` communication loss | ![Grafana alerting row](docs/screenshots/grafana-prometheus-alerting.png) **Grafana**: Prometheus alerting row (firing, suppressed, webhook deliveries, rule list) |
 
 ## Device inventory
 
@@ -164,6 +168,7 @@ docker compose exec mosquitto sh -c 'mosquitto_sub -u monitor -P "$(cat /run/loc
 | GET | `/api/simulation/scenarios` · `/api/simulation/state` | Scenario list · current simulator state |
 | POST | `/api/simulation/{scenario}` | Trigger a scenario (`reset` included); `?deviceId=` for communication loss |
 | GET | `/metrics` | Prometheus metrics |
+| POST | `/api/integrations/alertmanager` | Alertmanager webhook receiver (`Authorization: Bearer` token from the local-secrets volume); writes firing/resolved Prometheus alerts to the event log |
 
 ```bash
 curl -s localhost:8080/api/overview | python3 -m json.tool
@@ -176,6 +181,24 @@ curl -s -X POST localhost:8080/api/simulation/reset
 ```
 
 Exported metrics include `industrial_device_online`, `industrial_device_last_seen_timestamp_seconds`, `industrial_ups_battery_percent`, `industrial_ups_input_voltage_volts`, `industrial_ups_output_voltage_volts`, `industrial_generator_running`, `industrial_generator_state`, `industrial_generator_fuel_percent`, `industrial_temperature_celsius`, `industrial_humidity_percent`, `industrial_power_consumption_watts`, `industrial_active_alerts{severity}`, `industrial_telemetry_messages_total`, `industrial_telemetry_errors_total{reason}`, `industrial_telemetry_duplicates_total` and `industrial_mqtt_connected`, plus an ingestion-latency histogram. Labels are bounded (device IDs, severities, fixed reasons).
+
+## Alerting: two layers
+
+Alerts are split by what each layer can actually know, and no threshold is defined twice.
+
+| Layer | Where | Covers | Why there |
+|---|---|---|---|
+| Site / equipment alerts | Backend alert engine (C#) | Mains failure, UPS battery, generator, temperature, overload, camera, device communication loss | Needs state: acknowledgement that does not resolve, hysteresis, recovery delay, escalation, incident correlation, history in SQLite |
+| Platform health | Prometheus rules → Alertmanager | Backend down, backend ↔ MQTT disconnected, gateway offline (LWT), telemetry pipeline stalled, rejected/slow ingestion, MQTT flapping, scrape targets down, failing notifications | The backend cannot reliably report its own failure ("who watches the watcher") |
+| Bridge | Prometheus rule | `SiteCriticalAlertsOpen` (≥ 1 critical site alert for 15 s), `SiteWarningsUnresolved` (warnings open > 10 min) | Lets site alerts use Alertmanager routing (in production: e-mail, Teams/Slack, on-call) |
+
+Rules: [`infrastructure/prometheus/rules/industrial-alerts.yml`](infrastructure/prometheus/rules/industrial-alerts.yml), with promtool unit tests in [`tests/prometheus/`](tests/prometheus/industrial-alerts.test.yml). Routing: [`infrastructure/alertmanager/alertmanager.yml`](infrastructure/alertmanager/alertmanager.yml).
+
+* **Delivery:** Alertmanager sends notifications to a local webhook in the backend, authenticated with a generated bearer token. They appear in the dashboard under **Alerts & Incidents → Event log** (category `Prometheus`). No external service is needed. Repeated notifications are logged only when an alert's state changes.
+* **Inhibition:** while `IotGatewayOffline` or `BackendMqttDisconnected` fires, the resulting `DeviceOffline` and `TelemetryPipelineStalled` symptoms are suppressed, so one root-cause notification arrives instead of seven.
+* **Try it:** stop the gateway with `docker compose stop iot-gateway`. After about 30 s, Prometheus `/alerts` shows `IotGatewayOffline` plus six `DeviceOffline` alerts, and Alertmanager (http://localhost:9094) delivers only `IotGatewayOffline`; the others are marked suppressed. Restart it with `docker compose start iot-gateway`.
+
+Note: the Prometheus **Alerts** page only lists rules evaluated by Prometheus. Equipment alerts are on the React Alerts page and in Grafana, or in Prometheus as the metric `industrial_active_alerts`.
 
 ## Simulation scenarios
 
@@ -201,9 +224,10 @@ Scenarios can be combined, and the seeded model makes them repeatable. `SIM_SPEE
 |---|---|---|
 | Unit (Python) | `docker build --target test simulator` / `gateway` | Register encoding/decoding and scaling, int16/uint32, enums, scenario physics (power failure sequence, start failure, HVAC heating/recovery, overload trip, reset) |
 | Unit + integration (.NET) | `docker build --target test backend` | Alert thresholds and hysteresis, deduplication, escalation/de-escalation, recovery delay, acknowledgement semantics, incident correlation, telemetry validation, duplicate/retained/late messages, stale detection and its suppression (in-memory SQLite, controllable clock) |
+| Alert rules | `promtool test rules` (in `run-unit-tests.sh`) | Prometheus rules against the exact label shapes the backend exports (`for:` durations, recovery, annotations); `promtool check config` and `amtool check-config` |
 | All unit tests | `./scripts/run-unit-tests.sh` | All of the above |
-| Smoke | `./scripts/smoke-test.sh` | Acceptance criteria 1–10 against the running stack (Modbus read, MQTT on the wire, backend ingestion, SQLite history, REST, Prometheus targets, Grafana provisioning, every dashboard query returns data, UI + proxy) |
-| End-to-end | `./tests/e2e/failure-and-recovery.sh` | Criteria 11–15: power failure incident + acknowledgement, start failure with Warning→Critical escalation and recovery, communication loss, broker and gateway restarts with automatic recovery, history surviving `docker compose down`/`up` (~7 min) |
+| Smoke | `./scripts/smoke-test.sh` | Acceptance criteria 1–10 against the running stack (Modbus read, MQTT on the wire, backend ingestion, SQLite history, REST, Prometheus targets, alert rules loaded and Alertmanager connected, webhook authentication, Grafana provisioning, every dashboard query returns data, UI + proxy) |
+| End-to-end | `./tests/e2e/failure-and-recovery.sh` | Criteria 11–15: power failure incident + acknowledgement, start failure with Warning→Critical escalation and recovery, the Prometheus → Alertmanager → webhook chain (firing and resolved), communication loss, broker and gateway restarts with automatic recovery, history surviving `docker compose down`/`up` (~7 min) |
 
 Results recorded during development are in [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md).
 
@@ -214,6 +238,7 @@ Results recorded during development are in [docs/TEST_RESULTS.md](docs/TEST_RESU
 | A port is in use | `ss -ltn \| grep 3100` and change it in `.env` (e.g. `PROMETHEUS_PORT=9092`), then `docker compose up -d` |
 | Devices offline | `docker compose logs iot-gateway` (timeouts or refused connections per device); `docker compose ps device-simulator` |
 | No data in the backend | `curl localhost:8080/health/ready` (MQTT status); watch the broker with `mosquitto_sub` (see above); `docker compose logs mosquitto` for auth/ACL denials |
+| Prometheus "Alerts" page empty | Expected in a healthy stack: it shows Prometheus rules only (inactive = green). Make sure you opened **9091**, not another Prometheus on 9090. Equipment alerts are on the React Alerts page |
 | Grafana panels empty | Prometheus → Status → Targets (`backend-api` must be UP); `curl localhost:8080/metrics \| grep industrial_` |
 | Values frozen | They shouldn't be: offline devices lose their Prometheus series and the UI marks values "last known". Check `GET /api/devices/{id}` → `communicationStatus` |
 | Reset doesn't clear alerts immediately | Expected: values recover gradually and alerts resolve after hysteresis plus a 5 s recovery delay (`./scripts/reset-demo.sh` waits for it) |
@@ -253,15 +278,15 @@ More in [docs/ARCHITECTURE.md § Design decisions](docs/ARCHITECTURE.md#8-design
 * `EnsureCreated` instead of EF Core migrations, so schema changes need a fresh volume.
 * The UI polls every 2–5 s (no push updates). There is no authentication or user management.
 * Time is compressed in the simulator (fast battery drain, accelerated operating hours).
-* Alert rules are code with configurable thresholds, not user-editable at runtime. There are no notifications (e-mail/SMS/webhook).
+* Alert rules are code with configurable thresholds, not user-editable at runtime. Alertmanager only notifies the local backend webhook (no e-mail/SMS/on-call integration is configured), and it runs as a single instance.
 
 ## Future improvements
 
 * Real hardware: Raspberry Pi gateway with RS-485/Modbus RTU, vendor register profiles loaded from configuration.
 * MQTT over TLS with client certificates, API authentication (OIDC) and role-based acknowledgement.
 * PostgreSQL/TimescaleDB, EF Core migrations, downsampling for long-term history.
-* SignalR push to the UI, notification channels, alert silencing and maintenance windows.
-* Prometheus alerting rules and Alertmanager for platform health; OpenTelemetry tracing across services.
+* SignalR push to the UI, real notification channels in Alertmanager (e-mail, Teams/Slack, on-call), maintenance windows.
+* OpenTelemetry tracing across services.
 * Multi-site topics and a fleet view; deployment to AWS (IoT Core or MQTT on ECS, ECS/EKS for services, RDS).
 
 ## Repository layout
@@ -271,9 +296,10 @@ simulator/        Python Modbus TCP device simulator (physics model, command lis
 gateway/          Python IoT gateway (Modbus client -> MQTT) + tests
 backend/          ASP.NET Core API (src/) and xUnit tests (tests/)
 frontend/         React + TypeScript + Tailwind dashboard, nginx config
-infrastructure/   mosquitto (config, ACL, entrypoint), prometheus, grafana provisioning + dashboard, secrets generator
+infrastructure/   mosquitto (config, ACL, entrypoint), prometheus (+ alert rules), alertmanager, grafana provisioning + dashboard, secrets generator
 scripts/          smoke-test.sh, demo.sh, reset-demo.sh, run-unit-tests.sh
 tests/e2e/        end-to-end failure and recovery test
+tests/prometheus/ promtool unit tests for the alerting rules
 docs/             ARCHITECTURE.md, REGISTER_MAP.md, DEMO.md, TEST_RESULTS.md, screenshots/
 compose.yaml      the whole stack
 ```

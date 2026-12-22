@@ -10,6 +10,10 @@ open_alert() { # open_alert TYPE [SEVERITY]
   py_true "any(a['alertType']=='$1' and ('${2:-}'=='' or a['severity']=='${2:-}') for a in d)" "$API/api/alerts/active"
 }
 no_open_alerts() { py_true "len(d) == 0" "$API/api/alerts/active"; }
+prom_firing() { py_true "any(a['labels']['alertname']=='$1' and a['state']=='firing' for a in d['data']['alerts'])" "$PROM/api/v1/alerts"; }
+prom_events() { # number of event log entries of TYPE for Prometheus alert NAME
+  jget "$API/api/events?category=Prometheus&pageSize=500" "sum(e['eventType']=='$1' and e['message'].startswith('[$2]') for e in d['items'])"
+}
 alert_id() { jget "$API/api/alerts/active" "next(a['id'] for a in d if a['alertType']=='$1')"; }
 
 info "Precondition: reset simulation and wait for a clean state"
@@ -50,9 +54,17 @@ wait_until "UpsBatteryLow Warning (< 30 %)" 120 open_alert UpsBatteryLow Warning
 batt_id=$(alert_id UpsBatteryLow)
 wait_until "UpsBatteryLow escalated to Critical (< 15 %)" 60 open_alert UpsBatteryLow Critical
 check "escalation updated the same alert (no duplicate)" test "$(alert_id UpsBatteryLow)" = "$batt_id"
+wait_until "Prometheus rule SiteCriticalAlertsOpen firing" 60 prom_firing SiteCriticalAlertsOpen
+wait_until "Alertmanager delivered it to the backend event log (webhook)" 60 \
+  py_true "any(e['eventType']=='PrometheusAlertFiring' and e['message'].startswith('[SiteCriticalAlertsOpen]') for e in d['items'])" \
+  "$API/api/events?category=Prometheus&pageSize=50"
+resolved_before=$(prom_events PrometheusAlertResolved SiteCriticalAlertsOpen)
+resolution_logged() { (( $(prom_events PrometheusAlertResolved SiteCriticalAlertsOpen) > resolved_before )); }
 post "$API/api/simulation/reset" >/dev/null
 wait_until "battery recovers: UpsBatteryLow de-escalates to Warning" 60 open_alert UpsBatteryLow Warning
 wait_until "all alerts resolved after recovery (hysteresis + recovery delay)" 120 no_open_alerts
+wait_until "resolution delivered by Alertmanager (PrometheusAlertResolved)" 90 \
+  resolution_logged
 
 # --------------------------------------------------------------------------------------------
 info "12. Communication loss triggers a stale/offline alert"

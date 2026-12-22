@@ -83,6 +83,23 @@ docker compose restart mosquitto     # broker outage
 
 **Expected:** MQTT pills turn red briefly, then the backend and gateway reconnect automatically and telemetry resumes. There are no false "TelemetryMissing" alerts, because stale alerts are suppressed while the backend itself is disconnected.
 
+## Step 8: platform alerting with Prometheus and Alertmanager (optional, 90 s)
+
+```bash
+docker compose stop iot-gateway       # simulate an edge gateway failure
+```
+
+**Expected:**
+1. The backend raises GatewayOffline and the dashboard's Gateway pill turns red.
+2. After about 30 s, Prometheus (http://localhost:9091/alerts) shows **IotGatewayOffline** plus six **DeviceOffline** alerts firing.
+3. Alertmanager (http://localhost:9094) shows the six DeviceOffline alerts as **suppressed** (inhibited by the root cause). Only IotGatewayOffline is delivered, and it appears in **Alerts & Incidents → Event log** with category `Prometheus`.
+
+Talking point: equipment alerts live in the backend (they need acknowledgement, incidents and history); Prometheus watches the pipeline from outside, because a failing component cannot report its own failure.
+
+```bash
+docker compose start iot-gateway      # recovery: alerts resolve, resolution is logged
+```
+
 ## Fully automated alternative
 
 ```bash

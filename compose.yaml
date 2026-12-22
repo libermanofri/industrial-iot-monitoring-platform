@@ -92,6 +92,7 @@ services:
       Database__Path: /data/industrial-monitoring.db
       Monitoring__StaleAfterSeconds: ${STALE_AFTER_SECONDS:-10}
       Monitoring__TelemetryRetentionHours: ${TELEMETRY_RETENTION_HOURS:-24}
+      Alertmanager__WebhookTokenFile: /run/local-secrets/alertmanager_webhook_token
     volumes:
       - backend-data:/data
       - local-secrets:/run/local-secrets:ro
@@ -116,13 +117,16 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
       - --web.enable-lifecycle
+      - --web.external-url=http://localhost:${PROMETHEUS_PORT:-9091}
     volumes:
       - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9091}:9090"
     depends_on:
       backend-api: { condition: service_started }
+      alertmanager: { condition: service_started }
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
       interval: 10s
@@ -130,6 +134,30 @@ services:
       retries: 5
     restart: unless-stopped
     mem_limit: 512m
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.external-url=http://localhost:${ALERTMANAGER_PORT:-9094}
+      - --cluster.listen-address=
+    volumes:
+      - ./infrastructure/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+      - local-secrets:/run/local-secrets:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${ALERTMANAGER_PORT:-9094}:9093"
+    depends_on:
+      secrets-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    mem_limit: 128m
     logging: *default-logging
 
   grafana:
@@ -187,4 +215,5 @@ volumes:
   mosquitto-data:
   backend-data:
   prometheus-data:
+  alertmanager-data:
   grafana-data:

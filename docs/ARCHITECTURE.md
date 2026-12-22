@@ -18,7 +18,8 @@ flowchart LR
         DB[("SQLite<br/>volume backend-data")]
     end
     subgraph obs["Observability & UI"]
-        PROM["prometheus"]
+        PROM["prometheus<br/>alert rules"]
+        AM["alertmanager"]
         GRAF["grafana"]
         UI["frontend<br/>React + nginx"]
     end
@@ -31,6 +32,8 @@ flowchart LR
     API --- DB
     PROM -- "scrape /metrics every 5 s" --> API
     GRAF -- "PromQL" --> PROM
+    PROM -- "alerts" --> AM
+    AM -- "webhook (Bearer)" --> API
     UI -- "REST /api (nginx proxy)" --> API
 ```
 
@@ -45,7 +48,8 @@ Every arrow is real network communication over the Compose network. No component
 | `device-simulator` | Physical model of a small site (power path, UPS, generator controller, room thermal model, camera, sensor). Exposes it as a Modbus TCP server (unit IDs 1–6). Consumes simulation commands from MQTT and changes the *model*, never the telemetry. | gateway (Modbus), broker | none (internal) |
 | `iot-gateway` | Polls each device over Modbus TCP every 2 s, decodes registers to engineering units, normalises them to JSON and publishes them with QoS 1. Detects failures (timeouts, refused connections), reconnects with backoff, reports availability through MQTT Last Will. | simulator, broker | none |
 | `backend-api` | Subscribes to telemetry, validates, de-duplicates, persists to SQLite, keeps the latest device state, detects stale devices, evaluates alert rules, manages alerts and incidents, exposes REST + OpenAPI + `/metrics`, publishes simulation commands. | broker, SQLite | 8080 |
-| `prometheus` | Scrapes `backend-api:8080/metrics` every 5 s, 7-day retention. | backend | 9091 → 9090 |
+| `prometheus` | Scrapes `backend-api:8080/metrics` every 5 s (plus itself and Alertmanager), 7-day retention. Evaluates the alerting rules in `infrastructure/prometheus/rules`. | backend, alertmanager | 9091 → 9090 |
+| `alertmanager` | Groups, inhibits and routes Prometheus alerts; delivers them to the backend webhook with a generated bearer token. | backend | 9094 → 9093 |
 | `grafana` | Provisioned datasource and dashboard (files in `infrastructure/grafana`), anonymous read-only viewer, admin password from the secrets volume. | prometheus | 3101 → 3000 |
 | `frontend` | React SPA served by nginx, which also reverse-proxies `/api` to the backend (same origin, so no CORS). | backend | 3100 → 8080 |
 
@@ -139,6 +143,36 @@ flowchart TB
 | TelemetryMissing | any device | Critical | no fresh telemetry for 10 s |
 | GatewayOffline | gateway01 | Critical | gateway LWT `offline` |
 
+### 5.1 Prometheus alerting (platform health)
+
+The backend engine above owns every equipment/site alert. Prometheus owns what the backend cannot reliably report about itself, so no threshold is defined in two places.
+
+| Rule | Expression (summary) | For | Severity |
+|---|---|---|---|
+| BackendApiDown | `up{job="backend-api"} == 0` | 30 s | critical |
+| BackendMqttDisconnected | `industrial_mqtt_connected == 0` | 30 s | critical |
+| IotGatewayOffline | `industrial_gateway_online == 0` (MQTT LWT) | 30 s | critical |
+| TelemetryPipelineStalled | `sum(rate(industrial_telemetry_messages_total[1m])) == 0` | 1 m | critical |
+| TelemetryRejections | rejected messages > 0.05/s | 2 m | warning |
+| TelemetryIngestionSlow | p95 ingestion > 250 ms | 5 m | warning |
+| MqttConnectionFlapping | > 3 reconnects in 15 min | | warning |
+| ScrapeTargetDown | any other target down | 1 m | warning |
+| AlertNotificationsFailing | Alertmanager delivery failures | 5 m | warning |
+| DeviceOffline | `industrial_device_online == 0` | 30 s | warning |
+| SiteCriticalAlertsOpen | `industrial_active_alerts{severity="critical"} > 0` (bridge from the backend engine) | 15 s | critical |
+| SiteWarningsUnresolved | warnings open for 10 min | 10 m | warning |
+
+**Alertmanager** (`infrastructure/alertmanager/alertmanager.yml`):
+* groups by `alertname` and `layer`; critical alerts are sent with no group wait
+* **inhibits** symptoms while their root cause fires: `IotGatewayOffline` suppresses `DeviceOffline` and `TelemetryPipelineStalled`; `BackendMqttDisconnected` also suppresses `IotGatewayOffline`; `BackendApiDown` suppresses `AlertNotificationsFailing`
+* delivers to `POST /api/integrations/alertmanager`
+
+The backend checks the bearer token in constant time (`CryptographicOperations.FixedTimeEquals`) and writes each alert's firing/resolved transition once to the event log (category `Prometheus`). Repeated group notifications are de-duplicated by fingerprint, status and start time. Without a token file the endpoint answers 503.
+
+**Known gap:** if the backend itself is down, the notification about it cannot be delivered to the backend. It stays visible in Prometheus and Alertmanager. A production setup adds an independent channel (e-mail or on-call) for `layer="platform"` alerts.
+
+**Tests:** `tests/prometheus/industrial-alerts.test.yml` (promtool) feeds series with the exact labels the backend exports. A first draft of the rules used `severity="Critical"` while the backend exports lowercase `critical`; the rule never fired, and the live test exposed it. These tests now guard against that class of mistake.
+
 ## 6. Data model (SQLite)
 
 | Table | Content | Notes |
@@ -147,7 +181,7 @@ flowchart TB
 | `Telemetry` | Every accepted sample: device, timestamp, session, sequence, metrics JSON | Index (DeviceId, Timestamp); unique (DeviceId, SessionId, Sequence); 24 h retention |
 | `Alerts` | Lifecycle fields: severity, peak severity, status, triggered/acknowledged/resolved, recovery timer | Filtered unique index for dedup; never deleted |
 | `Incidents` | Correlation key, title, max severity, start/resolution | |
-| `Events` | Audit log: alert lifecycle, device online/offline, simulation commands | 7-day retention |
+| `Events` | Audit log: alert lifecycle, device online/offline, simulation commands, Prometheus alerts delivered by Alertmanager | 7-day retention |
 
 The schema is created from the EF Core model on first start (`Database.EnsureCreatedAsync()` in `Program.cs`) and SQLite runs in WAL mode. **Trade-off:** `EnsureCreated` cannot evolve an existing schema. For a production system, switch to EF Core migrations (`dotnet ef migrations add Initial` and `Database.MigrateAsync()`).
 
@@ -156,7 +190,7 @@ The schema is created from the EF Core model on first start (`Database.EnsureCre
 The simulator runs a deterministic (seeded) physics model at 2 Hz. Its timings are compressed so that each scenario is visible within 30–90 s, and `SIM_SPEED` multiplies time further.
 
 * **Power failure**: the panel loses mains, so UPS input drops to 0 V and the UPS discharges at about 1.2 %/s × load/50 %. HVAC (not on UPS) stops. After 5 s the generator cranks for 4 s, the voltage ramps up, the ATS transfers, and the UPS returns to mains mode and recharges. When mains is restored, the generator runs an 8 s cooldown and returns to standby.
-* **Generator start failure**: the same sequence, but cranking ends in `failed`, so the UPS keeps discharging (Warning at about 60 s, Critical at about 75 s) and the output switches off when the battery is empty, which takes the camera offline too.
+* **Generator start failure**: the same sequence, but cranking ends in `failed`, so the UPS keeps discharging (Warning at about 60 s, Critical at about 75 s) and the output switches off when the battery is empty, which takes the camera offline too. If the engine is still running when the scenario starts (for example in cooldown right after a previous outage), it is stopped first, so the scenario always demonstrates a failed start.
 * **HVAC failure**: the compressor faults, and the room heats as `0.28 °C/s × (45 − T)/23`, crossing 30 °C in about 35 s and 35 °C in about 70 s. After reset the compressor pulls the room back to the 22 °C setpoint.
 * **Reset** clears faults, but physical quantities recover gradually (the battery recharges, the room cools). Alerts therefore resolve naturally as the values cross the hysteresis thresholds. History is never deleted.
 
@@ -173,6 +207,7 @@ The simulator runs a deterministic (seeded) physics model at 2 Hz. Its timings a
 | In-memory latest state + DB | Fast API reads; DB is the source of truth after restart. | Single backend instance only. |
 | Polling from the React UI (2–3 s) | Simple and robust. | SignalR/WebSockets would reduce latency and load. |
 | Alert rules in code, thresholds in config | Type-safe, testable, explainable. | New rule types require a deployment. |
+| Two alerting layers (backend engine + Prometheus) | Stateful site alerts need acknowledgement, incidents and history; pipeline failures must be detected from outside the backend. | Two places to look (bridged by `SiteCriticalAlertsOpen` and the event log). |
 
 ## 9. Implementation phases (as executed)
 

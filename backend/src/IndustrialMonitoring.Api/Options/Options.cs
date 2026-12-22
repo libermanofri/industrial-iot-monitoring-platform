@@ -53,3 +53,11 @@ public sealed class AlertRuleOptions
     /// <summary>A condition must stay clear this long before its alert auto-resolves (anti-flapping).</summary>
     public int RecoveryDelaySeconds { get; set; } = 5;
 }
+
+/// <summary>Alertmanager webhook receiver (section "Alertmanager").</summary>
+public sealed class AlertmanagerOptions
+{
+    public const string Section = "Alertmanager";
+    /// <summary>File holding the bearer token Alertmanager must send. Without it the webhook is disabled.</summary>
+    public string? WebhookTokenFile { get; set; }
+}
