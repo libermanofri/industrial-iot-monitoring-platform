@@ -7,7 +7,7 @@ A containerised, end-to-end monitoring platform for a **critical-infrastructure 
 ![React dashboard during a generator start failure](docs/screenshots/overview-incident.png)
 
 ## Contents
-[Problem](#problem-statement) · [Architecture](#architecture) · [Stack](#technology-stack) · [Quick start](#installation-and-startup) · [URLs](#dashboard-access) · [Devices & registers](#device-inventory) · [MQTT](#mqtt-topic-structure) · [API](#rest-api) · [Alerting](#alerting-two-layers) · [Scenarios](#simulation-scenarios) · [Testing](#testing) · [Troubleshooting](#troubleshooting) · [Design](#design-decisions) · [Security](#security-considerations) · [Limitations](#current-limitations) · [Future](#future-improvements)
+[Problem](#problem-statement) · [Architecture](#architecture) · [Stack](#technology-stack) · [Quick start](#installation-and-startup) · [Try it: two scenarios](#try-it-two-scenarios) · [URLs](#dashboard-access) · [Devices & registers](#device-inventory) · [MQTT](#mqtt-topic-structure) · [API](#rest-api) · [Alerting](#alerting-two-layers) · [Scenarios](#simulation-scenarios) · [Testing](#testing) · [Troubleshooting](#troubleshooting) · [Design](#design-decisions) · [Security](#security-considerations) · [Limitations](#current-limitations) · [Future](#future-improvements)
 
 ## Problem statement
 
@@ -66,7 +66,7 @@ Details: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 **Requirements:** Docker Engine or Docker Desktop with Compose v2. Nothing else: no .NET SDK, Python, Node.js or databases on the host. The test scripts use `curl` and `python3` (standard library only).
 
 ```bash
-git clone <repo> industrial-iot-monitoring-platform && cd industrial-iot-monitoring-platform
+git clone https://github.com/libermanofri/industrial-iot-monitoring-platform.git && cd industrial-iot-monitoring-platform
 cp .env.example .env        # optional: change ports, simulation speed, ...
 docker compose up -d --build
 ./scripts/smoke-test.sh     # verifies the whole pipeline (~1 min)
@@ -81,6 +81,58 @@ docker compose stop                  # stop (keeps containers + data)
 docker compose down                  # remove containers (keeps data volumes)
 docker compose down -v               # remove everything incl. history and credentials
 ```
+
+## Try it: two scenarios
+
+Open the dashboard (http://localhost:3100) and check that it shows 6 devices online, power source *Utility mains* and no open alerts. If not, run `./scripts/reset-demo.sh` first. Trigger each scenario from **Simulation Control** or with the `curl` command, then watch **Overview** and **Alerts & Incidents**. Times are approximate and assume a fully charged UPS battery.
+
+### 1. Power failure, generator works
+
+```bash
+curl -X POST localhost:8080/api/simulation/power-failure
+```
+
+| Time | What to look at |
+|---|---|
+| ~3 s | Power source changes to *UPS battery* and UPS input voltage drops to 0 V. Alerts: `MainsPowerFailure` (Critical), `UpsOnBattery` and `HvacCoolingFailure` (Warning; the HVAC is not UPS-backed) |
+| 5–10 s | Generator goes from *Standby* to *Cranking*; the battery drops to about 90 % |
+| ~10–13 s | Generator *Running*, power source *Generator*, battery recharging, cooling back on |
+| ~20 s | `UpsOnBattery` and `HvacCoolingFailure` resolve on their own. `MainsPowerFailure` stays open, because the mains are still down |
+
+**What it shows:** the backup chain works, so the load never loses power. The **Incidents** tab groups all four alerts into one *Power supply disruption* incident.
+
+Before the next scenario, run `./scripts/reset-demo.sh`. It restores the mains and waits until all alerts have resolved.
+
+### 2. Power failure, generator fails to start
+
+```bash
+curl -X POST localhost:8080/api/simulation/generator-start-failure
+```
+
+| Time | What to look at |
+|---|---|
+| ~3 s | Same start as scenario 1: the site runs on the UPS battery |
+| ~12 s | Generator *Failed*, `GeneratorStartFailure` (Critical). The power source stays *UPS battery* |
+| ~40 s | No cooling, so the room passes 30 °C: `HighTemperature` (Warning, then Critical above 35 °C at ~70 s) |
+| ~65–80 s | `UpsBatteryLow` opens as Warning (< 30 %), then the same alert **escalates** to Critical (< 15 %) |
+| ~95 s | Battery empty: `UpsOutputOff` (Critical), power source *No supply*, and the camera goes offline because the UPS feeds it |
+
+**What it shows:** one failed component cascades through power, cooling and security. Run `./scripts/reset-demo.sh` and watch the alerts clear gradually as the battery recharges and the room cools.
+
+### Following the flow
+
+A trigger never writes a value or an alert directly. It changes the simulated equipment, and the result comes back through the full pipeline:
+
+`REST → MQTT command → simulator → Modbus registers → gateway → MQTT telemetry → backend → alerts → dashboard / Grafana`
+
+| Stage | Where to see it |
+|---|---|
+| Command received | **Simulation Control** → *Last command: applied* |
+| Telemetry on the wire | `mosquitto_sub` command under [MQTT topic structure](#mqtt-topic-structure); look at `inputVoltage` and `batteryPercentage` of `ups01` |
+| Alert lifecycle | **Alerts & Incidents** → *Active alerts*, *Incidents*, *Event log* |
+| Trends | Grafana (http://localhost:3101): voltages, UPS battery, temperature |
+
+A longer guided walkthrough is in [docs/DEMO.md](docs/DEMO.md).
 
 ## Dashboard access
 
@@ -206,8 +258,8 @@ Trigger them from the **Simulation Control** page, with `curl`, or with `./scrip
 
 | Scenario | What happens physically | Expected alerts (approx. time) |
 |---|---|---|
-| `power-failure` | Mains lost → UPS on battery, HVAC stops → generator cranks after 5 s, runs at ~10 s, ATS transfers, UPS recharges | MainsPowerFailure (Critical), UpsOnBattery (Warning, resolves ~15 s), HvacCoolingFailure (Warning, resolves), GeneratorRunning (Info) – all in one **power incident** |
-| `generator-start-failure` | Mains lost **and** generator fails to crank → UPS keeps discharging, room heats | + GeneratorStartFailure (Critical), UpsBatteryLow Warning (~60 s) → **escalates** to Critical (~75 s), HighTemperature |
+| `power-failure` | Mains lost → UPS on battery, HVAC stops → generator cranks after 5 s, runs at ~10 s, ATS transfers, UPS recharges | MainsPowerFailure (Critical), UpsOnBattery (Warning, resolves ~20 s), HvacCoolingFailure (Warning, resolves), GeneratorRunning (Info) – all in one **power incident** |
+| `generator-start-failure` | Mains lost **and** generator fails to crank → UPS keeps discharging, room heats | + GeneratorStartFailure (Critical), UpsBatteryLow Warning (~65 s) → **escalates** to Critical (~80 s), HighTemperature |
 | `hvac-failure` | Compressor fault → temperature rises | HvacCoolingFailure (Warning), HighTemperature Warning > 30 °C (~35 s) → Critical > 35 °C (~70 s) |
 | `device-communication-loss` | Chosen unit ID stops answering Modbus (default `sensor01`) | TelemetryMissing (Critical) after 10 s; device shown offline, values marked "last known" |
 | `low-ups-battery` | Failing battery string drains while on mains | UpsBatteryLow Warning → Critical |

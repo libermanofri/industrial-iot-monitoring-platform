@@ -1,12 +1,12 @@
 # Technical Demonstration (3–5 minutes)
 
-A repeatable script for showing the platform. Every effect you show is produced by the real pipeline: REST command → MQTT → simulator physics → Modbus TCP → gateway → MQTT → backend → UI/Grafana.
+A repeatable walkthrough of the platform. Every effect you show is produced by the real pipeline: REST command → MQTT → simulator physics → Modbus TCP → gateway → MQTT → backend → UI/Grafana.
 
-## Before the demo (2 minutes, off-camera)
+## Before the demo (2 minutes)
 
 ```bash
 docker compose up -d --build        # if not running
-./scripts/smoke-test.sh             # expect "All 25 checks passed."
+./scripts/smoke-test.sh             # expect "All 31 checks passed."
 ./scripts/reset-demo.sh             # clean state: no open alerts
 ```
 
@@ -24,7 +24,7 @@ docker compose exec mosquitto sh -c 'mosquitto_sub -u monitor -P "$(cat /run/loc
 
 ## Step 1: the architecture (30 s)
 
-Show the Mermaid diagram in the README. Key sentence: *"Six simulated devices expose real Modbus registers. A Python gateway polls them every 2 seconds and publishes normalised JSON over MQTT with QoS 1. The C# backend consumes it, stores history in SQLite, evaluates alert rules and exposes REST and Prometheus metrics."*
+See the Mermaid diagram in the README. Six simulated devices expose real Modbus registers. A Python gateway polls them every 2 seconds and publishes normalised JSON over MQTT with QoS 1. The C# backend consumes it, stores history in SQLite, evaluates alert rules and exposes REST and Prometheus metrics.
 
 **Expected:** Overview shows 6/6 devices online, power source "Utility mains", 0 critical alerts.
 
@@ -45,19 +45,19 @@ Simulation Control → **Mains power failure** → Trigger (or `curl -X POST loc
 |---|---|
 | 0–3 s | Power source "UPS battery"; **MainsPowerFailure (Critical)**, **UpsOnBattery (Warning)**, HVAC cooling stopped (no power) |
 | ~10 s | Generator "running", source "Generator", panel voltage back at ~229 V; GeneratorRunning (Information) |
-| ~15–20 s | UpsOnBattery and HvacCoolingFailure auto-resolve (5 s recovery delay); battery recharging |
+| ~20 s | UpsOnBattery and HvacCoolingFailure auto-resolve (5 s recovery delay); battery recharging |
 | Grafana | Voltage panel shows the drop to 0 V and the generator ramp; UPS battery dip; mains stat turns red "FAILED" |
 
 Then:
 
-* **Alerts & Incidents → Active:** press **Acknowledge** on MainsPowerFailure. It changes to *Acknowledged* but stays open: *"acknowledging never resolves the fault."*
+* **Alerts & Incidents → Active:** press **Acknowledge** on MainsPowerFailure. It changes to *Acknowledged* but stays open: acknowledging never resolves the fault.
 * **Incidents tab:** one "Power supply disruption" incident correlating the alerts.
 
 ## Step 4: escalation (optional, 90 s)
 
 Trigger **Generator start failure** (after a reset). The generator fails to crank, so the UPS keeps discharging and the room heats.
 
-**Expected:** GeneratorStartFailure (Critical). UpsBatteryLow appears as Warning at about 60 s and **escalates to Critical** at about 75 s. It is the same alert (same ID), with the escalation recorded in the event log.
+**Expected:** GeneratorStartFailure (Critical). UpsBatteryLow appears as Warning at about 65 s and **escalates to Critical** at about 80 s. It is the same alert (same ID), with the escalation recorded in the event log.
 
 ## Step 5: communication loss (45 s)
 
@@ -94,7 +94,7 @@ docker compose stop iot-gateway       # simulate an edge gateway failure
 2. After about 30 s, Prometheus (http://localhost:9091/alerts) shows **IotGatewayOffline** plus six **DeviceOffline** alerts firing.
 3. Alertmanager (http://localhost:9094) shows the six DeviceOffline alerts as **suppressed** (inhibited by the root cause). Only IotGatewayOffline is delivered, and it appears in **Alerts & Incidents → Event log** with category `Prometheus`.
 
-Talking point: equipment alerts live in the backend (they need acknowledgement, incidents and history); Prometheus watches the pipeline from outside, because a failing component cannot report its own failure.
+Why two layers: equipment alerts live in the backend (they need acknowledgement, incidents and history); Prometheus watches the pipeline from outside, because a failing component cannot report its own failure.
 
 ```bash
 docker compose start iot-gateway      # recovery: alerts resolve, resolution is logged

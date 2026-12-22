@@ -1,6 +1,12 @@
 # local configuration and secrets
 .env
+.env.*
+!.env.example
 *.secret
+*.pem
+*.key
+*.pfx
+private/
 secrets/
 !infrastructure/secrets/
 
