@@ -129,6 +129,10 @@ class FacilityModel:
             # so this scenario also triggers a mains failure.
             f.generator_start_failure = True
             f.mains_failure = True
+            # A generator still running (e.g. in cooldown right after a previous outage) would
+            # simply pick the load up again. Stop it so the scenario always shows a failed start.
+            if self.gen_state in (GEN_CRANKING, GEN_RUNNING, GEN_COOLDOWN):
+                self.gen_state, self.gen_timer = GEN_STANDBY, 0.0
         elif scenario == "hvac-failure":
             f.hvac_failure = True
         elif scenario == "device-communication-loss":

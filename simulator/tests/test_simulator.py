@@ -1,6 +1,6 @@
 import pytest
 
-from app.model import GEN_FAILED, GEN_RUNNING, GEN_STANDBY, FacilityModel
+from app.model import GEN_COOLDOWN, GEN_FAILED, GEN_RUNNING, GEN_STANDBY, FacilityModel
 from app.registers import DEVICES_BY_ID, Register, encode_device, encode_value
 
 
@@ -75,6 +75,22 @@ def test_generator_start_failure_keeps_ups_discharging():
     assert m.battery_pct < b1 - 5
     run(m, 60)
     assert m.battery_pct < 15  # critical battery reachable within ~90 s
+
+
+def test_generator_start_failure_during_cooldown_still_fails_to_start():
+    # regression: triggered a few seconds after recovering from a power failure, the engine was
+    # still in cooldown and simply took the load again instead of demonstrating a failed start
+    m = FacilityModel(seed=1)
+    m.apply_scenario("power-failure")
+    run(m, 15)
+    assert m.gen_state == GEN_RUNNING
+    m.apply_scenario("reset")
+    run(m, 3)
+    assert m.gen_state == GEN_COOLDOWN
+    m.apply_scenario("generator-start-failure")
+    run(m, 20)
+    assert m.gen_state == GEN_FAILED
+    assert m.values["generator01"]["startFailure"] is True
 
 
 def test_hvac_failure_heats_room_and_recovers_after_reset():
