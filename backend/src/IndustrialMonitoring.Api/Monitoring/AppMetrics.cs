@@ -1,16 +1,19 @@
 using IndustrialMonitoring.Api.Alerts;
+using IndustrialMonitoring.Api.Domain;
+using IndustrialMonitoring.Api.Processing;
 using Prometheus;
 
 namespace IndustrialMonitoring.Api.Monitoring;
 
 /// <summary>
-/// Prometheus metrics. Labels are bounded: device_id/device_type come from the fixed site
-/// inventory, severity and alert_type from code constants, reason from a fixed set.
+/// Prometheus metrics. Labels are bounded: site_id, gateway_id, device_id and device_type come from the
+/// configured inventory, severity, alert_type and reason from code constants. Session IDs, command IDs
+/// and message texts are never used as labels.
 /// </summary>
 public static class AppMetrics
 {
-    private static readonly string[] DeviceLabels = ["device_id", "device_type"];
-    private static readonly string[] IdLabel = ["device_id"];
+    private static readonly string[] DeviceLabels = ["site_id", "device_id", "device_type"];
+    private static readonly string[] IdLabel = ["site_id", "device_id"];
 
     private static Gauge DeviceGauge(string name, string help) =>
         Metrics.CreateGauge(name, help, new GaugeConfiguration { LabelNames = IdLabel });
@@ -44,24 +47,46 @@ public static class AppMetrics
     public static readonly Gauge CameraLatency = DeviceGauge("industrial_camera_latency_seconds", "Camera network latency");
 
     public static readonly Gauge ActiveAlerts = Metrics.CreateGauge("industrial_active_alerts",
-        "Open (active or acknowledged) alerts by severity", new GaugeConfiguration { LabelNames = ["severity"] });
+        "Open (active or acknowledged) alerts by severity", new GaugeConfiguration { LabelNames = ["site_id", "severity"] });
     public static readonly Counter AlertsRaised = Metrics.CreateCounter("industrial_alerts_raised_total",
-        "Alerts raised", new CounterConfiguration { LabelNames = ["severity", "alert_type"] });
+        "Alerts raised", new CounterConfiguration { LabelNames = ["site_id", "severity", "alert_type"] });
     public static readonly Counter TelemetryMessages = Metrics.CreateCounter("industrial_telemetry_messages_total",
-        "Accepted telemetry messages", new CounterConfiguration { LabelNames = ["device_type"] });
+        "Accepted telemetry messages", new CounterConfiguration { LabelNames = ["site_id", "device_type"] });
     public static readonly Counter TelemetryErrors = Metrics.CreateCounter("industrial_telemetry_errors_total",
-        "Rejected or failed MQTT messages", new CounterConfiguration { LabelNames = ["reason"] });
+        "Rejected or failed MQTT messages", new CounterConfiguration { LabelNames = ["site_id", "reason"] });
     public static readonly Counter TelemetryDuplicates = Metrics.CreateCounter("industrial_telemetry_duplicates_total",
-        "Duplicate telemetry deliveries ignored (QoS 1 redelivery)");
+        "Telemetry ignored because the same session and sequence was already stored", new CounterConfiguration { LabelNames = ["site_id"] });
     public static readonly Counter TelemetryLate = Metrics.CreateCounter("industrial_telemetry_late_total",
-        "Telemetry stored as history only because it arrived too late to be live state");
+        "Telemetry stored as history only because it arrived too late to be live state", new CounterConfiguration { LabelNames = ["site_id"] });
+    public static readonly Counter InvalidMeasurements = Metrics.CreateCounter("industrial_invalid_measurements_total",
+        "Measurements that failed validation", new CounterConfiguration { LabelNames = ["site_id", "device_id", "reason"] });
+    public static readonly Counter SequenceGaps = Metrics.CreateCounter("industrial_telemetry_sequence_gaps_total",
+        "Observed gaps in the sequence numbers of a gateway session", new CounterConfiguration { LabelNames = IdLabel });
+    public static readonly Counter MissingSamples = Metrics.CreateCounter("industrial_telemetry_missing_samples_total",
+        "Sequence numbers skipped by the observed gaps (some may arrive late)", new CounterConfiguration { LabelNames = IdLabel });
     public static readonly Histogram IngestionDuration = Metrics.CreateHistogram("industrial_telemetry_ingestion_duration_seconds",
         "Time to validate, persist and evaluate one telemetry message",
         new HistogramConfiguration { Buckets = Histogram.ExponentialBuckets(0.001, 2, 12) });
-    public static readonly Gauge MqttConnected = Metrics.CreateGauge("industrial_mqtt_connected", "1 if the backend is connected to the MQTT broker");
-    public static readonly Counter MqttReconnects = Metrics.CreateCounter("industrial_mqtt_reconnects_total", "Successful MQTT (re)connections");
+    public static readonly Histogram PollDuration = Metrics.CreateHistogram("industrial_modbus_poll_duration_seconds",
+        "Modbus read duration measured by the gateway",
+        new HistogramConfiguration { LabelNames = ["site_id", "device_type"], Buckets = Histogram.ExponentialBuckets(0.001, 2, 12) });
+    public static readonly Histogram SampleAge = Metrics.CreateHistogram("industrial_telemetry_sample_age_seconds",
+        "Time from reading the device to receipt by the backend (gateway processing, buffering, MQTT and clock offset)",
+        new HistogramConfiguration { LabelNames = ["site_id"], Buckets = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300] });
+    public static readonly Gauge QueueDepth = Metrics.CreateGauge("industrial_ingestion_queue_depth",
+        "Messages waiting in the in-process ingestion queue (capacity 10000)");
+    public static readonly Histogram QueueWait = Metrics.CreateHistogram("industrial_ingestion_queue_wait_seconds",
+        "Time a message waited in the ingestion queue",
+        new HistogramConfiguration { Buckets = Histogram.ExponentialBuckets(0.0001, 4, 10) });
+    public static readonly Histogram DatabaseWrite = Metrics.CreateHistogram("industrial_database_write_duration_seconds",
+        "Time to store one telemetry sample in SQLite",
+        new HistogramConfiguration { Buckets = Histogram.ExponentialBuckets(0.0005, 2, 12) });
+    public static readonly Gauge DeviceMaintenance = Metrics.CreateGauge("industrial_device_maintenance",
+        "1 while the device is in planned maintenance", new GaugeConfiguration { LabelNames = IdLabel });
+    public static readonly Gauge MqttConnected = Metrics.CreateGauge("industrial_mqtt_connected", "1 if the backend is connected to the MQTT broker and all required subscriptions are active");
+    public static readonly Counter MqttReconnects = Metrics.CreateCounter("industrial_mqtt_reconnects_total", "Times the MQTT link became ready (connected and subscribed)");
     public static readonly Gauge GatewayOnline = Metrics.CreateGauge("industrial_gateway_online",
-        "1 if the IoT gateway reports online (MQTT LWT based)", new GaugeConfiguration { LabelNames = ["gateway_id"] });
+        "1 if the IoT gateway reports online (MQTT LWT based)", new GaugeConfiguration { LabelNames = ["site_id", "gateway_id"] });
 
     private static readonly Gauge[] ValueGauges =
     [
@@ -70,10 +95,35 @@ public static class AppMetrics
         PanelCurrent, MainsAvailable, Overload, CameraFps, CameraLatency,
     ];
 
+    /// <summary>
+    /// Creates the rarely incremented counters with value 0. Prometheus cannot see the first increment of a
+    /// series that starts at 1, so rate() and increase() would miss exactly the first fault.
+    /// </summary>
+    public static void Initialize(SiteInventory inventory)
+    {
+        foreach (var site in inventory.All)
+        {
+            TelemetryDuplicates.WithLabels(site.SiteId);
+            TelemetryLate.WithLabels(site.SiteId);
+        }
+        foreach (var key in inventory.ExpectedDevices)
+        {
+            SequenceGaps.WithLabels(key.SiteId, key.DeviceId);
+            MissingSamples.WithLabels(key.SiteId, key.DeviceId);
+            foreach (var reason in new[] { TelemetryQuality.OutOfRange, TelemetryQuality.WrongType, TelemetryQuality.UnknownMetric })
+                InvalidMeasurements.WithLabels(key.SiteId, key.DeviceId, reason);
+            SetMaintenance(key, false);
+        }
+    }
+
     public static void RecordTelemetry(DeviceSnapshot s, DateTime timestamp)
     {
-        DeviceLastSeen.WithLabels(s.DeviceId, s.DeviceType).Set(new DateTimeOffset(timestamp).ToUnixTimeMilliseconds() / 1000.0);
-        void Set(Gauge g, double? v) { if (v is { } value) g.WithLabels(s.DeviceId).Set(value); }
+        DeviceLastSeen.WithLabels(s.Key.SiteId, s.Key.DeviceId, s.DeviceType).Set(new DateTimeOffset(timestamp).ToUnixTimeMilliseconds() / 1000.0);
+        void Set(Gauge g, double? v)
+        {
+            if (v is { } value) g.WithLabels(s.Key.SiteId, s.Key.DeviceId).Set(value);
+            else g.RemoveLabelled(s.Key.SiteId, s.Key.DeviceId); // invalid or missing: a gap is honest, a frozen value is not
+        }
         double? Flag(string n) => s.Flag(n) is { } b ? (b ? 1 : 0) : null;
         switch (s.DeviceType)
         {
@@ -115,10 +165,13 @@ public static class AppMetrics
         }
     }
 
-    public static void SetOnline(string deviceId, string deviceType, bool online)
+    public static void SetOnline(DeviceKey key, string deviceType, bool online)
     {
-        DeviceOnline.WithLabels(deviceId, deviceType).Set(online ? 1 : 0);
+        DeviceOnline.WithLabels(key.SiteId, key.DeviceId, deviceType).Set(online ? 1 : 0);
         if (!online)
-            foreach (var g in ValueGauges) g.RemoveLabelled(deviceId);
+            foreach (var g in ValueGauges) g.RemoveLabelled(key.SiteId, key.DeviceId);
     }
+
+    public static void SetMaintenance(DeviceKey key, bool active) =>
+        DeviceMaintenance.WithLabels(key.SiteId, key.DeviceId).Set(active ? 1 : 0);
 }

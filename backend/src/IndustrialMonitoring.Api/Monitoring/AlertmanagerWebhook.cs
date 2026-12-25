@@ -23,10 +23,11 @@ public sealed record AlertmanagerAlert(
 
 /// <summary>
 /// Records Prometheus/Alertmanager notifications in the event log, so platform-health alerts appear
-/// next to site events. Alertmanager re-sends a whole group whenever it changes and repeats it on
+/// next to site events. Alerts with a known site_id belong to that site; all others are platform-wide and
+/// visible to administrators only. Alertmanager re-sends a whole group whenever it changes and repeats it on
 /// repeat_interval, so each alert is logged only when its state (firing/resolved) changes.
 /// </summary>
-public sealed class AlertmanagerWebhookProcessor(IServiceScopeFactory scopeFactory, TimeProvider clock)
+public sealed class AlertmanagerWebhookProcessor(IServiceScopeFactory scopeFactory, SiteInventory inventory, TimeProvider clock)
 {
     public const int MaxAlertsPerNotification = 200;
     private const int MaxTracked = 2000;
@@ -61,9 +62,10 @@ public sealed class AlertmanagerWebhookProcessor(IServiceScopeFactory scopeFacto
             db.Events.Add(new EventLogEntry
             {
                 Timestamp = clock.GetUtcNow().UtcDateTime,
+                SiteId = inventory.Find(labels.GetValueOrDefault("site_id"))?.SiteId,
                 Category = "Prometheus",
                 EventType = status == "firing" ? "PrometheusAlertFiring" : "PrometheusAlertResolved",
-                DeviceId = deviceId is not null && DeviceCatalog.KnownDeviceIds.Contains(deviceId) ? deviceId : null,
+                DeviceId = DeviceCatalog.Find(deviceId) is null ? null : deviceId,
                 Severity = status == "firing" ? MapSeverity(labels.GetValueOrDefault("severity")) : null,
                 // the summary may embed the value at the time it was rendered, so resolutions only name the alert
                 Message = Truncate(status == "firing" ? $"[{name}] {summary}" : $"[{name}] resolved{Scope(labels)}", 500),
@@ -87,7 +89,7 @@ public sealed class AlertmanagerWebhookProcessor(IServiceScopeFactory scopeFacto
 
     private static string Scope(Dictionary<string, string> labels)
     {
-        var parts = new[] { "device_id", "gateway_id", "job" }
+        var parts = new[] { "site_id", "device_id", "gateway_id", "job" }
             .Where(labels.ContainsKey).Select(k => $"{k}={labels[k]}").ToList();
         return parts.Count == 0 ? "" : $" ({string.Join(", ", parts)})";
     }

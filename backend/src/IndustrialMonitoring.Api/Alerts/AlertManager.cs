@@ -11,16 +11,19 @@ public enum AcknowledgeResult { Acknowledged, AlreadyAcknowledged, AlreadyResolv
 
 /// <summary>
 /// Owns the alert lifecycle: Active -> (Acknowledged) -> Resolved.
-/// * Deduplication: at most one open alert per (device, alert type); repeated evaluations update it.
+/// * Deduplication: at most one open alert per (site, device, alert type); repeated evaluations update it.
 /// * Escalation / de-escalation: severity changes in place and is recorded in the event log.
 /// * Automatic resolution after the condition stays clear for the recovery delay.
 /// * Acknowledgement never resolves an alert; only the underlying condition clearing does.
-/// * Incident correlation: alerts of the same domain (power, cooling, communication) share an open incident.
+/// * Incident correlation: alerts of the same site and domain (power, cooling, communication) share an open incident.
+/// * No evidence, no decision: a rule whose input metrics are invalid or missing leaves its alert untouched.
+/// * Recovery must be observed: an outage interrupts it, so elapsed time alone never resolves an alert.
 /// All mutations are serialized through a single gate, because telemetry ingestion, the stale
 /// monitor and API requests can change alerts concurrently.
 /// </summary>
 public sealed class AlertManager(
     IServiceScopeFactory scopeFactory,
+    SiteInventory inventory,
     IOptionsMonitor<AlertRuleOptions> rules,
     TimeProvider clock,
     ILogger<AlertManager> logger)
@@ -31,40 +34,63 @@ public sealed class AlertManager(
     public Task EvaluateTelemetryAsync(DeviceSnapshot snapshot, CancellationToken ct) =>
         WithDbAsync(async db =>
         {
-            var open = await OpenAlertsAsync(db, snapshot.DeviceId, ct);
+            var open = await OpenAlertsAsync(db, snapshot.Key, ct);
             var conditions = AlertEvaluator.Evaluate(snapshot, open.ToDictionary(a => a.AlertType, a => a.Severity), rules.CurrentValue);
-            await ReconcileAsync(db, snapshot.DeviceId, AlertTypes.TelemetryDerived(snapshot.DeviceType), conditions, open, ct);
+            var derived = AlertTypes.TelemetryDerived(snapshot.DeviceType).ToLookup(snapshot.HasEvidenceFor);
+            // An undecidable sample also interrupts a running recovery timer: "clear for 5 s" must be observed, not assumed.
+            foreach (var alert in open.Where(a => a.ClearingSince is not null && derived[false].Contains(a.AlertType)))
+                alert.ClearingSince = null;
+            var (decided, all) = ObserveMeasurements(snapshot, conditions, open.FirstOrDefault(a => a.AlertType == AlertTypes.MeasurementInvalid));
+            if (db.ChangeTracker.HasChanges()) await db.SaveChangesAsync(ct);
+            await ReconcileAsync(db, snapshot.Key, decided ? [.. derived[true], AlertTypes.MeasurementInvalid] : [.. derived[true]], all, open, ct);
+        }, ct);
+
+    /// <summary>
+    /// The evidence for the open alerts of a device was interrupted (telemetry stale, broker lost, backend restarted):
+    /// pending recoveries start again with the next observation. The alerts themselves do not change.
+    /// </summary>
+    public Task InterruptRecoveryAsync(DeviceKey key, CancellationToken ct) =>
+        WithDbAsync(async db =>
+        {
+            foreach (var alert in await OpenAlertsAsync(db, key, ct))
+            {
+                alert.ClearingSince = null;
+                alert.PendingMetricsJson = MeasurementRecovery.Interrupt(alert.PendingMetricsJson);
+            }
+            if (db.ChangeTracker.HasChanges()) await db.SaveChangesAsync(ct);
         }, ct);
 
     /// <summary>
     /// Set or clear a single externally evaluated condition (stale telemetry, gateway offline).
     /// Returns true while an alert of that type is still open (e.g. waiting out the recovery delay).
     /// </summary>
-    public async Task<bool> SetConditionAsync(string deviceId, string alertType, AlertCondition? condition, CancellationToken ct)
+    public async Task<bool> SetConditionAsync(DeviceKey key, string alertType, AlertCondition? condition, CancellationToken ct)
     {
         var stillOpen = false;
         await WithDbAsync(async db =>
         {
-            var open = await OpenAlertsAsync(db, deviceId, ct);
-            await ReconcileAsync(db, deviceId, [alertType], condition is null ? [] : [condition], open, ct);
-            stillOpen = await db.Alerts.AnyAsync(a => a.DeviceId == deviceId && a.AlertType == alertType && a.Status != AlertStatus.Resolved, ct);
+            var open = await OpenAlertsAsync(db, key, ct);
+            await ReconcileAsync(db, key, [alertType], condition is null ? [] : [condition], open, ct);
+            stillOpen = await db.Alerts.AnyAsync(a => a.SiteId == key.SiteId && a.DeviceId == key.DeviceId
+                && a.AlertType == alertType && a.Status != AlertStatus.Resolved, ct);
         }, ct);
         return stillOpen;
     }
 
-    public async Task<(AcknowledgeResult Result, Alert? Alert)> AcknowledgeAsync(Guid alertId, string? acknowledgedBy, CancellationToken ct)
+    /// <summary>The site is part of the lookup: an alert ID of another site is simply not found.</summary>
+    public async Task<(AcknowledgeResult Result, Alert? Alert)> AcknowledgeAsync(string siteId, Guid alertId, string acknowledgedBy, CancellationToken ct)
     {
         (AcknowledgeResult, Alert?) outcome = (AcknowledgeResult.NotFound, null);
         await WithDbAsync(async db =>
         {
-            var alert = await db.Alerts.FirstOrDefaultAsync(a => a.Id == alertId, ct);
+            var alert = await db.Alerts.FirstOrDefaultAsync(a => a.SiteId == siteId && a.Id == alertId, ct);
             if (alert is null) { outcome = (AcknowledgeResult.NotFound, null); return; }
             if (alert.Status == AlertStatus.Resolved) { outcome = (AcknowledgeResult.AlreadyResolved, alert); return; }
             if (alert.Status == AlertStatus.Acknowledged) { outcome = (AcknowledgeResult.AlreadyAcknowledged, alert); return; }
             var now = Now();
             alert.Status = AlertStatus.Acknowledged;
             alert.AcknowledgedAt = now;
-            alert.AcknowledgedBy = string.IsNullOrWhiteSpace(acknowledgedBy) ? "operator" : acknowledgedBy.Trim();
+            alert.AcknowledgedBy = acknowledgedBy;
             alert.LastChangedAt = now;
             AddEvent(db, now, "AlertAcknowledged", alert, $"{alert.AlertType} on {alert.DeviceId} acknowledged by {alert.AcknowledgedBy}");
             await db.SaveChangesAsync(ct);
@@ -77,6 +103,32 @@ public sealed class AlertManager(
     public Task RefreshMetricsAsync(CancellationToken ct) => WithDbAsync(db => RefreshGaugesAsync(db, ct), ct);
 
     // ------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Follows the invalid metrics of MeasurementInvalid one by one. Returns false while a metric still lacks
+    /// evidence, so that the alert stays as it is, and the conditions with the updated state attached.
+    /// </summary>
+    private (bool Decided, IReadOnlyList<AlertCondition> Conditions) ObserveMeasurements(DeviceSnapshot snapshot, IReadOnlyList<AlertCondition> conditions, Alert? alert)
+    {
+        var condition = conditions.FirstOrDefault(c => c.AlertType == AlertTypes.MeasurementInvalid);
+        if (condition is null && alert is null) return (true, conditions);
+
+        var now = Now();
+        var before = alert is null ? [] : MeasurementRecovery.Parse(alert.PendingMetricsJson, snapshot.DeviceType);
+        var (pending, recoveredSince) = MeasurementRecovery.Observe(before, snapshot, now, TimeSpan.FromSeconds(rules.CurrentValue.RecoveryDelaySeconds));
+        var json = MeasurementRecovery.Serialize(pending);
+        if (alert is null)
+            return (true, [.. conditions.Select(c => c == condition ? c with { PendingMetricsJson = json } : c)]);
+
+        if (alert.PendingMetricsJson != json) alert.PendingMetricsJson = json;
+        if (condition is not null && pending.Keys.Any(m => !before.ContainsKey(m)))
+        {
+            alert.Description = condition.Description; // another metric became invalid: name it
+            alert.LastChangedAt = now;
+        }
+        if (pending.Count == 0) alert.ClearingSince = recoveredSince; // every metric completed its own recovery delay
+        return (condition is not null || pending.Count == 0, conditions);
+    }
 
     private async Task WithDbAsync(Func<AppDbContext, Task> action, CancellationToken ct)
     {
@@ -94,10 +146,10 @@ public sealed class AlertManager(
 
     private DateTime Now() => clock.GetUtcNow().UtcDateTime;
 
-    private static Task<List<Alert>> OpenAlertsAsync(AppDbContext db, string deviceId, CancellationToken ct) =>
-        db.Alerts.Where(a => a.DeviceId == deviceId && a.Status != AlertStatus.Resolved).ToListAsync(ct);
+    private static Task<List<Alert>> OpenAlertsAsync(AppDbContext db, DeviceKey key, CancellationToken ct) =>
+        db.Alerts.Where(a => a.SiteId == key.SiteId && a.DeviceId == key.DeviceId && a.Status != AlertStatus.Resolved).ToListAsync(ct);
 
-    private async Task ReconcileAsync(AppDbContext db, string deviceId, IReadOnlyList<string> managedTypes,
+    private async Task ReconcileAsync(AppDbContext db, DeviceKey key, IReadOnlyList<string> managedTypes,
         IReadOnlyList<AlertCondition> conditions, List<Alert> open, CancellationToken ct)
     {
         var now = Now();
@@ -112,7 +164,7 @@ public sealed class AlertManager(
 
             if (condition is not null && alert is null)
             {
-                alert = await RaiseAsync(db, deviceId, condition, now, ct);
+                alert = await RaiseAsync(db, key, condition, now, ct);
                 touchedIncidents.Add(alert.IncidentId!.Value);
                 changed = true;
             }
@@ -140,7 +192,7 @@ public sealed class AlertManager(
                     alert.LastChangedAt = now;
                     AddEvent(db, now, "AlertResolved", alert,
                         $"{alert.AlertType} on {alert.DeviceId} resolved after {FormatDuration(now - alert.TriggeredAt)}");
-                    logger.LogInformation("Alert resolved {AlertType} on {DeviceId}", alert.AlertType, alert.DeviceId);
+                    logger.LogInformation("Alert resolved {AlertType} on {Device}", alert.AlertType, key);
                     if (alert.IncidentId is { } id) touchedIncidents.Add(id);
                 }
                 changed = true;
@@ -157,27 +209,29 @@ public sealed class AlertManager(
         await RefreshGaugesAsync(db, ct);
     }
 
-    private async Task<Alert> RaiseAsync(AppDbContext db, string deviceId, AlertCondition c, DateTime now, CancellationToken ct)
+    private async Task<Alert> RaiseAsync(AppDbContext db, DeviceKey key, AlertCondition c, DateTime now, CancellationToken ct)
     {
         var alert = new Alert
         {
             Id = Guid.NewGuid(),
-            DeviceId = deviceId,
+            SiteId = key.SiteId,
+            DeviceId = key.DeviceId,
             AlertType = c.AlertType,
             Severity = c.Severity,
             PeakSeverity = c.Severity,
             Description = c.Description,
             Value = c.Value,
+            PendingMetricsJson = c.PendingMetricsJson,
             Status = AlertStatus.Active,
             TriggeredAt = now,
             LastChangedAt = now,
         };
-        var incident = await FindOrOpenIncidentAsync(db, deviceId, c, now, ct);
+        var incident = await FindOrOpenIncidentAsync(db, key, c, now, ct);
         alert.IncidentId = incident.Id;
         db.Alerts.Add(alert);
-        AddEvent(db, now, "AlertRaised", alert, $"{c.Severity} {c.AlertType} on {deviceId}: {c.Description}");
-        AppMetrics.AlertsRaised.WithLabels(c.Severity.ToString().ToLowerInvariant(), c.AlertType).Inc();
-        logger.LogWarning("Alert raised {Severity} {AlertType} on {DeviceId}: {Description}", c.Severity, c.AlertType, deviceId, c.Description);
+        AddEvent(db, now, "AlertRaised", alert, $"{c.Severity} {c.AlertType} on {key.DeviceId}: {c.Description}");
+        AppMetrics.AlertsRaised.WithLabels(key.SiteId, c.Severity.ToString().ToLowerInvariant(), c.AlertType).Inc();
+        logger.LogWarning("Alert raised {Severity} {AlertType} on {Device}: {Description}", c.Severity, c.AlertType, key, c.Description);
         return alert;
     }
 
@@ -201,13 +255,13 @@ public sealed class AlertManager(
         }
         AddEvent(db, now, escalated ? "AlertEscalated" : "AlertDeescalated", alert,
             $"{alert.AlertType} on {alert.DeviceId} {(escalated ? "escalated" : "de-escalated")} {previous} -> {c.Severity}{note}");
-        logger.LogInformation("Alert {AlertType} on {DeviceId} severity {Previous} -> {Severity}", alert.AlertType, alert.DeviceId, previous, c.Severity);
+        logger.LogInformation("Alert {AlertType} on {Device} severity {Previous} -> {Severity}", alert.AlertType, new DeviceKey(alert.SiteId, alert.DeviceId), previous, c.Severity);
     }
 
-    private static async Task<Incident> FindOrOpenIncidentAsync(AppDbContext db, string deviceId, AlertCondition c, DateTime now, CancellationToken ct)
+    private static async Task<Incident> FindOrOpenIncidentAsync(AppDbContext db, DeviceKey device, AlertCondition c, DateTime now, CancellationToken ct)
     {
         var domain = c.Domain ?? AlertTypes.Domain(c.AlertType);
-        var key = domain is null ? $"{deviceId}:{c.AlertType}" : $"domain:{domain}";
+        var key = domain is null ? $"{device.SiteId}:{device.DeviceId}:{c.AlertType}" : $"{device.SiteId}:domain:{domain}";
         var incident = db.Incidents.Local.FirstOrDefault(i => i.CorrelationKey == key && i.Status == IncidentStatus.Open)
                        ?? await db.Incidents.FirstOrDefaultAsync(i => i.CorrelationKey == key && i.Status == IncidentStatus.Open, ct);
         if (incident is not null) return incident;
@@ -215,6 +269,7 @@ public sealed class AlertManager(
         incident = new Incident
         {
             Id = Guid.NewGuid(),
+            SiteId = device.SiteId,
             CorrelationKey = key,
             Title = domain switch
             {
@@ -230,7 +285,7 @@ public sealed class AlertManager(
         db.Incidents.Add(incident);
         db.Events.Add(new EventLogEntry
         {
-            Timestamp = now, Category = "Incident", EventType = "IncidentOpened", DeviceId = deviceId,
+            Timestamp = now, SiteId = device.SiteId, Category = "Incident", EventType = "IncidentOpened", DeviceId = device.DeviceId,
             Severity = c.Severity, Message = $"Incident opened: {incident.Title}",
         });
         return incident;
@@ -249,26 +304,27 @@ public sealed class AlertManager(
                 incident.ResolvedAt = now;
                 db.Events.Add(new EventLogEntry
                 {
-                    Timestamp = now, Category = "Incident", EventType = "IncidentResolved", Severity = incident.Severity,
+                    Timestamp = now, SiteId = incident.SiteId, Category = "Incident", EventType = "IncidentResolved", Severity = incident.Severity,
                     Message = $"Incident resolved: {incident.Title} ({incident.Alerts.Count} alerts, {FormatDuration(now - incident.StartedAt)})",
                 });
             }
         }
     }
 
-    private static async Task RefreshGaugesAsync(AppDbContext db, CancellationToken ct)
+    private async Task RefreshGaugesAsync(AppDbContext db, CancellationToken ct)
     {
         var counts = await db.Alerts.Where(a => a.Status != AlertStatus.Resolved)
-            .GroupBy(a => a.Severity).Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
-        foreach (var severity in Enum.GetValues<AlertSeverity>())
-            AppMetrics.ActiveAlerts.WithLabels(severity.ToString().ToLowerInvariant())
-                .Set(counts.FirstOrDefault(c => c.Key == severity)?.Count ?? 0);
+            .GroupBy(a => new { a.SiteId, a.Severity }).Select(g => new { g.Key.SiteId, g.Key.Severity, Count = g.Count() }).ToListAsync(ct);
+        foreach (var site in inventory.All)
+            foreach (var severity in Enum.GetValues<AlertSeverity>())
+                AppMetrics.ActiveAlerts.WithLabels(site.SiteId, severity.ToString().ToLowerInvariant())
+                    .Set(counts.FirstOrDefault(c => c.SiteId == site.SiteId && c.Severity == severity)?.Count ?? 0);
     }
 
     private static void AddEvent(AppDbContext db, DateTime now, string type, Alert alert, string message) =>
         db.Events.Add(new EventLogEntry
         {
-            Timestamp = now, Category = "Alert", EventType = type, DeviceId = alert.DeviceId,
+            Timestamp = now, SiteId = alert.SiteId, Category = "Alert", EventType = type, DeviceId = alert.DeviceId,
             Severity = alert.Severity, Message = message, AlertId = alert.Id,
         });
 

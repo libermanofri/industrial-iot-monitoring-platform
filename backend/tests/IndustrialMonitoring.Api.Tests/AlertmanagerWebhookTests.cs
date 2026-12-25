@@ -14,7 +14,7 @@ public class AlertmanagerWebhookTests : IDisposable
     private static readonly DateTime Start = new(2026, 12, 21, 18, 0, 0, DateTimeKind.Utc);
 
     public AlertmanagerWebhookTests() =>
-        _processor = new AlertmanagerWebhookProcessor(_host.Services.GetRequiredService<IServiceScopeFactory>(), _host.Clock);
+        _processor = new AlertmanagerWebhookProcessor(_host.Services.GetRequiredService<IServiceScopeFactory>(), TestHost.Inventory, _host.Clock);
 
     private static AlertmanagerNotification Notification(params AlertmanagerAlert[] alerts) => new("4", "firing", "backend-webhook", [.. alerts]);
 
@@ -56,6 +56,17 @@ public class AlertmanagerWebhookTests : IDisposable
         Assert.All(events, e => Assert.Null(e.DeviceId));
         Assert.Null(events[1].Severity);
         Assert.Equal("[DeviceOffline] resolved (device_id=plc99)", events[1].Message);
+    }
+
+    [Fact]
+    public async Task Alerts_are_attributed_to_known_sites_and_stay_platform_wide_otherwise()
+    {
+        AlertmanagerAlert For(string site, string fp) => Alert("firing", fingerprint: fp) with
+        {
+            Labels = new() { ["alertname"] = "DeviceOffline", ["site_id"] = site, ["device_id"] = "ups01" },
+        };
+        await _processor.ProcessAsync(Notification(For("site02", "a"), For("site99", "b")), Ct);
+        Assert.Equal(["site02", null], Events().Select(e => e.SiteId));
     }
 
     [Theory]

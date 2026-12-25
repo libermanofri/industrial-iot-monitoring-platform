@@ -1,21 +1,12 @@
-import { api, type Overview as OverviewData } from "../api";
-import { Card, Empty, ErrorBanner, Kpi, Loading, Pill, SeverityBadge, Table, td, th, type Tone } from "../components/ui";
+import type { Overview as OverviewData, SiteApi } from "../api";
+import { Card, Empty, ErrorBanner, HealthPill, Kpi, Loading, Pill, powerSources, SeverityBadge, Table, td, th, type Tone } from "../components/ui";
 import { num, toPoints, TrendChart } from "../components/TrendChart";
 import { fmtDateTime, fmtDuration, fmtNumber } from "../format";
-import { usePolling } from "../usePolling";
+import { usePolling, type PollState } from "../usePolling";
 
-const sourceLabel: Record<OverviewData["power"]["source"], { text: string; tone: Tone }> = {
-  mains: { text: "Utility mains", tone: "ok" },
-  generator: { text: "Generator", tone: "warn" },
-  "ups-battery": { text: "UPS battery", tone: "crit" },
-  none: { text: "No supply", tone: "crit" },
-  unknown: { text: "Unknown", tone: "neutral" },
-};
-
-export function Overview() {
-  const overview = usePolling((s) => api.overview(s), 2500);
+export function Overview({ calls, overview }: { calls: SiteApi; overview: PollState<OverviewData> }) {
   const trends = usePolling(
-    (s) => Promise.all([api.telemetry("ups01", 10, 400, s), api.telemetry("panel01", 10, 400, s), api.telemetry("hvac01", 10, 400, s), api.telemetry("sensor01", 10, 400, s)]),
+    (s) => Promise.all(["ups01", "panel01", "hvac01", "sensor01"].map((id) => calls.telemetry(id, 10, 400, s))),
     5000,
   );
 
@@ -36,6 +27,16 @@ export function Overview() {
   return (
     <div className="space-y-5">
       {overview.error && <ErrorBanner message={overview.error} />}
+      <div className="flex flex-wrap items-center gap-3 text-sm text-slate-400">
+        <HealthPill health={o.health} /> {o.healthReason}
+        {o.health !== "Critical" && o.alerts.critical > 0 && <Pill tone="crit">{o.alerts.critical} critical alert{o.alerts.critical > 1 ? "s" : ""} still open</Pill>}
+        {o.devices.inMaintenance > 0 && <Pill tone="info">{o.devices.inMaintenance} in maintenance</Pill>}
+      </div>
+      {o.devices.withInvalidReadings > 0 && (
+        <div role="alert" className="rounded-md border border-amber-400/40 bg-amber-400/10 px-4 py-2.5 text-sm text-amber-200">
+          {o.devices.withInvalidReadings} device(s) report invalid readings. Untrusted values are shown as “—” here; the Devices page shows the last good value and the reason.
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
         <Kpi label="Devices" value={o.devices.total} hint={`${o.devices.online} online · ${o.devices.offline} offline`} />
@@ -43,12 +44,12 @@ export function Overview() {
         <Kpi label="Offline" value={o.devices.offline} tone={o.devices.offline > 0 ? "crit" : "ok"} />
         <Kpi label="Open alerts" value={o.alerts.open} tone={o.alerts.critical > 0 ? "crit" : o.alerts.warning > 0 ? "warn" : "ok"} hint={`${o.alerts.acknowledged} acknowledged`} />
         <Kpi label="Critical" value={o.alerts.critical} tone={o.alerts.critical > 0 ? "crit" : "ok"} hint={`${o.alerts.warning} warning · ${o.alerts.information} info`} />
-        <Kpi label="Power source" value={<span className="text-xl">{sourceLabel[p.source].text}</span>} tone={sourceLabel[p.source].tone}
+        <Kpi label="Power source" value={<span className="text-xl">{powerSources[p.source].text}</span>} tone={powerSources[p.source].tone}
           hint={p.mainsAvailable === false ? "Utility mains FAILED" : p.mainsAvailable ? "Utility mains available" : "Mains status unknown"} />
         <Kpi label="UPS battery" value={fmtNumber(p.upsBatteryPercentage)} unit={p.upsBatteryPercentage === null ? undefined : "%"} tone={battTone}
-          hint={p.upsBatteryPercentage === null ? "UPS offline" : `${p.upsOnBattery ? "On battery" : "On mains"} · ${fmtNumber(p.upsRuntimeMinutes, 0)} min runtime`} />
+          hint={p.upsBatteryPercentage === null ? "No live, valid reading" : `${p.upsOnBattery ? "On battery" : "On mains"} · ${fmtNumber(p.upsRuntimeMinutes, 0)} min runtime`} />
         <Kpi label="Room temp" value={fmtNumber(e.roomTemperature)} unit={e.roomTemperature === null ? undefined : "°C"} tone={tempTone}
-          hint={e.coolingActive === null ? "HVAC offline" : e.coolingActive ? `Cooling active · setpoint ${fmtNumber(e.setpoint)} °C` : "COOLING STOPPED"} />
+          hint={e.coolingActive === null ? "No live, valid reading" : e.coolingActive ? `Cooling active · setpoint ${fmtNumber(e.setpoint)} °C` : "COOLING STOPPED"} />
       </div>
 
       <div className="grid gap-5 xl:grid-cols-3">
@@ -69,7 +70,7 @@ export function Overview() {
             <dt className="text-slate-400">MQTT / Gateway</dt>
             <dd className="flex gap-1.5">
               <Pill tone={o.mqttConnected ? "ok" : "crit"}>MQTT</Pill>
-              <Pill tone={o.gatewayOnline ? "ok" : o.gatewayOnline === false ? "crit" : "neutral"}>Gateway</Pill>
+              <Pill tone={o.gatewayOnline ? "ok" : o.gatewayOnline === false ? "crit" : "neutral"}>{o.gatewayId}</Pill>
             </dd>
           </dl>
         </Card>

@@ -1,6 +1,11 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
-from app.model import GEN_COOLDOWN, GEN_FAILED, GEN_RUNNING, GEN_STANDBY, FacilityModel
+from app.command_guard import CommandGuard
+from app.main import build_context, handle_command, resolve_bind_address
+from app.model import (GEN_COOLDOWN, GEN_FAILED, GEN_RUNNING, GEN_STANDBY, OUT_OF_RANGE_READING, SCENARIOS,
+                       SENSOR_FAULT_DURATION_S, FacilityModel)
 from app.registers import DEVICES_BY_ID, Register, encode_device, encode_value
 
 
@@ -136,3 +141,95 @@ def test_communication_loss_tracks_device():
     m.apply_scenario("device-communication-loss", "camera01")
     assert m.faults.comm_loss == {"camera01"}
     assert "device-communication-loss" in m.faults.active_scenarios()
+
+
+def test_sensor_fault_corrupts_only_the_measurement_and_expires():
+    m = FacilityModel(seed=1)
+    m.apply_scenario("sensor-out-of-range", "ups01")
+    m.step(0.5)
+    assert m.measured_values("ups01")["batteryPercentage"] == 150.0
+    assert m.values["ups01"]["batteryPercentage"] == 100.0  # the physical battery is unaffected
+    assert m.measured_values("sensor01") == m.values["sensor01"]
+    ups = DEVICES_BY_ID["ups01"]
+    assert encode_device(ups, m.measured_values("ups01"))[2] == 1500  # representable in the register
+    run(m, SENSOR_FAULT_DURATION_S)
+    assert m.measured_values("ups01") == m.values["ups01"]
+    assert m.faults.active_scenarios() == []
+
+
+def test_every_out_of_range_reading_fits_its_register():
+    for device_id, (name, reading) in OUT_OF_RANGE_READING.items():
+        reg = next(r for r in DEVICES_BY_ID[device_id].registers if r.name == name)
+        assert encode_value(reg, reading) == [int(reading * reg.scale)]
+
+
+def test_reset_clears_sensor_faults_and_communication_loss():
+    m = FacilityModel()
+    m.apply_scenario("sensor-out-of-range", "hvac01")
+    m.apply_scenario("device-communication-loss", "camera01")
+    m.apply_scenario("reset")
+    assert m.faults.sensor_faults == {} and m.faults.comm_loss == set()
+
+
+# ---------------------------------------------------------------- commands
+def command(**overrides) -> dict:
+    return {"commandId": "c1", "siteId": "site01", "scenario": "power-failure", "deviceId": None,
+            "issuedAt": datetime.now(timezone.utc).isoformat(), **overrides}
+
+
+@pytest.fixture
+def rig():
+    model, ctx = FacilityModel(), build_context()
+    guard = CommandGuard("site01", frozenset(SCENARIOS), frozenset(DEVICES_BY_ID))
+    return model, ctx, guard
+
+
+def test_valid_command_is_applied_once_and_confirmed(rig):
+    model, ctx, guard = rig
+    cmd = command()
+    assert handle_command(cmd, model, ctx, guard) is True
+    assert handle_command(cmd, model, ctx, guard) is False  # QoS 1 redelivery
+    assert model.faults.mains_failure is True
+    assert [(c["commandId"], c["result"]) for c in guard.recent] == [("c1", "applied")]
+
+
+@pytest.mark.parametrize("overrides, result", [
+    ({"siteId": "site02"}, "rejected"),
+    ({"scenario": "duplicate-telemetry"}, "rejected"),  # belongs to the gateway
+    ({"deviceId": "plc99"}, "rejected"),
+    ({"commandId": ""}, "rejected"),
+    ({"issuedAt": "not-a-date"}, "rejected"),
+    ({"issuedAt": "2026-01-01T00:00:00"}, "rejected"),  # no time zone
+    ({"issuedAt": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()}, "expired"),
+    ({"issuedAt": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}, "rejected"),
+])
+def test_invalid_commands_change_nothing(rig, overrides, result):
+    model, ctx, guard = rig
+    handle_command(command(**overrides), model, ctx, guard)
+    assert model.faults.active_scenarios() == []
+    assert guard.recent[-1]["result"] == result
+
+
+@pytest.mark.parametrize("field", ["scenario", "deviceId", "siteId", "commandId", "issuedAt"])
+@pytest.mark.parametrize("value", [[], ["power-failure"], {}, {"a": 1}, 7, 1.5, True])
+def test_wrong_field_types_are_rejected_and_the_next_command_still_works(rig, field, value):
+    """The command loop also advances the physical model, so an exception would stop the whole simulator."""
+    model, ctx, guard = rig
+    assert handle_command(command(**{field: value}), model, ctx, guard) is True
+    assert guard.recent[-1]["result"] == "rejected"
+    assert model.faults.active_scenarios() == []
+    assert handle_command(command(commandId="next"), model, ctx, guard) is True
+    assert handle_command(command(commandId="next"), model, ctx, guard) is False
+    assert (guard.recent[-1]["result"], model.faults.mains_failure) == ("applied", True)
+
+
+def test_communication_loss_makes_only_that_unit_unreachable(rig):
+    model, ctx, guard = rig
+    handle_command(command(scenario="device-communication-loss", deviceId="camera01"), model, ctx, guard)
+    assert ctx.unreachable == {DEVICES_BY_ID["camera01"].unit_id}
+
+
+def test_modbus_server_binds_to_the_resolved_address_only():
+    assert resolve_bind_address("localhost", attempts=1) == "127.0.0.1"
+    with pytest.raises(OSError):
+        resolve_bind_address("does-not-exist.invalid", attempts=1)

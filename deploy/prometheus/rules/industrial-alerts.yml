@@ -1,0 +1,128 @@
+# Prometheus alerting rules.
+#
+# Division of responsibility:
+#   * Equipment/site alerts (mains failure, battery, temperature, ...) are owned by the backend alert
+#     engine, which needs state that Prometheus does not have: acknowledgement, incidents, hysteresis,
+#     history. Their thresholds are NOT duplicated here.
+#   * Prometheus watches the monitoring pipeline itself (things the backend cannot report about
+#     itself), and forwards "site has critical alerts" so it can be routed through Alertmanager.
+groups:
+  - name: platform-health
+    interval: 10s
+    rules:
+      - alert: BackendApiDown
+        expr: up{job="backend-api"} == 0
+        for: 30s
+        labels: { severity: critical, layer: platform }
+        annotations:
+          summary: "Backend API is not answering Prometheus scrapes"
+          description: "No metrics from backend-api for 30 s. Site alerts are not being evaluated."
+
+      - alert: BackendMqttDisconnected
+        expr: industrial_mqtt_connected == 0
+        for: 30s
+        labels: { severity: critical, layer: platform }
+        annotations:
+          summary: "Backend is disconnected from the MQTT broker"
+          description: "The connection or a required subscription is missing. Telemetry is incomplete until the backend is connected and fully subscribed."
+
+      - alert: IotGatewayOffline
+        expr: industrial_gateway_online == 0
+        for: 30s
+        labels: { severity: critical, layer: platform }
+        annotations:
+          summary: "{{ $labels.site_id }}: IoT gateway {{ $labels.gateway_id }} is offline"
+          description: "The gateway's MQTT availability (Last Will) reports offline: no device of this site is being polled."
+
+      - alert: TelemetryPipelineStalled
+        expr: sum by (site_id) (rate(industrial_telemetry_messages_total[1m])) == 0
+        for: 1m
+        labels: { severity: critical, layer: platform }
+        annotations:
+          summary: "{{ $labels.site_id }}: no telemetry accepted for over a minute"
+          description: "The backend is up but the gateway -> MQTT -> backend pipeline of this site delivers nothing."
+
+      - alert: TelemetryRejections
+        expr: sum by (site_id) (rate(industrial_telemetry_errors_total[5m])) > 0.05
+        for: 2m
+        labels: { severity: warning, layer: platform }
+        annotations:
+          summary: "{{ $labels.site_id }}: backend is rejecting messages ({{ $value | humanize }}/s)"
+          description: "Invalid or malformed MQTT messages; check industrial_telemetry_errors_total by reason."
+
+      - alert: TelemetryIngestionSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(industrial_telemetry_ingestion_duration_seconds_bucket[5m]))) > 0.25
+        for: 5m
+        labels: { severity: warning, layer: platform }
+        annotations:
+          summary: "p95 telemetry ingestion time is {{ $value | humanizeDuration }}"
+          description: "Processing (validation, SQLite write, alert evaluation) is slow; the inbound queue may grow."
+
+      - alert: IngestionQueueGrowing
+        expr: industrial_ingestion_queue_depth > 1000
+        for: 1m
+        labels: { severity: warning, layer: platform }
+        annotations:
+          summary: "{{ $value }} messages are waiting in the ingestion queue"
+          description: "The backend processes telemetry of all sites more slowly than it arrives (queue capacity 10000)."
+
+      - alert: MqttConnectionFlapping
+        expr: increase(industrial_mqtt_reconnects_total[15m]) > 3
+        labels: { severity: warning, layer: platform }
+        annotations:
+          summary: "Backend reconnected to MQTT {{ $value | humanize }} times in 15 min"
+          description: "Unstable broker connection (broker restarts, network or authentication problems)."
+
+      - alert: ScrapeTargetDown
+        expr: up{job!="backend-api"} == 0
+        for: 1m
+        labels: { severity: warning, layer: platform }
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }}"
+          description: "Target {{ $labels.instance }} has been down for 1 minute."
+
+      - alert: AlertNotificationsFailing
+        expr: sum(rate(alertmanager_notifications_failed_total[5m])) > 0
+        for: 5m
+        labels: { severity: warning, layer: platform }
+        annotations:
+          summary: "Alertmanager cannot deliver notifications"
+          description: "The webhook receiver (backend-api) is rejecting or not receiving notifications."
+
+  - name: devices
+    interval: 10s
+    rules:
+      # Planned maintenance withholds only this expected communication alert.
+      - alert: DeviceOffline
+        expr: industrial_device_online == 0 unless on (site_id, device_id) industrial_device_maintenance == 1
+        for: 30s
+        labels: { severity: warning, layer: devices }
+        annotations:
+          summary: "{{ $labels.site_id }}: {{ $labels.device_id }} ({{ $labels.device_type }}) is not delivering telemetry"
+          description: "The backend raised a TelemetryMissing alert for this device; see the Alerts page of the site."
+
+      - alert: TelemetrySequenceGaps
+        expr: sum by (site_id, device_id) (increase(industrial_telemetry_missing_samples_total[5m])) > 5
+        labels: { severity: warning, layer: devices }
+        annotations:
+          summary: "{{ $labels.site_id }}: {{ $labels.device_id }} skipped {{ $value | humanize }} samples in 5 min"
+          description: "Sequence numbers are missing: messages were lost, dropped or rejected, or they may still arrive late."
+
+  - name: site
+    interval: 10s
+    rules:
+      - alert: SiteCriticalAlertsOpen
+        expr: industrial_active_alerts{severity="critical"} > 0
+        for: 15s
+        labels: { severity: critical, layer: site }
+        annotations:
+          summary: "{{ $labels.site_id }}: {{ $value }} critical alert(s) open in the backend alert engine"
+          description: "Open the Alerts page of the site for details, acknowledgement and incident correlation."
+
+      - alert: SiteWarningsUnresolved
+        expr: industrial_active_alerts{severity="warning"} > 0
+        for: 10m
+        labels: { severity: warning, layer: site }
+        annotations:
+          summary: "{{ $labels.site_id }}: {{ $value }} warning alert(s) open for more than 10 minutes"
+          description: "Long-standing warnings need follow-up even if acknowledged."

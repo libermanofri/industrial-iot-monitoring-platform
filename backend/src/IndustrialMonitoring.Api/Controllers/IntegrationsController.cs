@@ -2,20 +2,27 @@ using System.Security.Cryptography;
 using System.Text;
 using IndustrialMonitoring.Api.Monitoring;
 using IndustrialMonitoring.Api.Options;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 
 namespace IndustrialMonitoring.Api.Controllers;
 
-/// <summary>Inbound integrations from the monitoring stack.</summary>
+/// <summary>
+/// Inbound integrations from the monitoring stack. Services authenticate with a bearer token instead of a user
+/// session, so the cookie rules (login, antiforgery) do not apply. nginx does not forward this path.
+/// </summary>
 [ApiController]
+[AllowAnonymous]
+[RequireAntiforgeryToken(required: false)]
 [Route("api/integrations")]
 [Produces("application/json")]
 public sealed class IntegrationsController(AlertmanagerWebhookProcessor processor, IOptions<AlertmanagerOptions> options) : ControllerBase
 {
     /// <summary>
     /// Alertmanager webhook receiver. Requires <c>Authorization: Bearer &lt;token&gt;</c> with the token
-    /// generated into the local-secrets volume. Firing/resolved Prometheus alerts are written to the event log.
+    /// generated into the credentials volume. Firing/resolved Prometheus alerts are written to the event log.
     /// </summary>
     [HttpPost("alertmanager")]
     [RequestSizeLimit(1_000_000)]

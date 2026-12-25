@@ -1,4 +1,4 @@
-"""IoT gateway: polls Modbus TCP devices and publishes normalized telemetry to MQTT.
+"""IoT gateway of one site: polls Modbus TCP devices and publishes normalized telemetry to MQTT.
 
 Design:
 * One poller thread and one Modbus TCP connection per device, so a device
@@ -10,6 +10,9 @@ Design:
 * Gateway availability uses a retained "online" message plus an MQTT
   Last Will and Testament ("offline") that the broker publishes if the
   gateway disappears without a clean disconnect.
+* MQTT uses TLS with certificate and host name verification, and the site's own account.
+* The gateway accepts only telemetry fault commands for its own site (see telemetry_faults.py)
+  and confirms them on a retained state topic. It never writes to a device.
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ import json
 import logging
 import os
 import signal
+import ssl
 import threading
 import time
 import uuid
@@ -27,25 +31,31 @@ import paho.mqtt.client as mqtt
 from pymodbus.client import ModbusTcpClient
 from pymodbus.exceptions import ModbusException
 
+from .command_guard import CommandGuard
 from .device_profiles import PROFILES, DeviceProfile, decode_block, units_for
 from .logging_setup import setup_logging
+from .telemetry_faults import SCENARIOS, TelemetryFaults
 
 log = logging.getLogger("gateway")
 
 SITE_ID = os.getenv("SITE_ID", "site01")
 GATEWAY_ID = os.getenv("GATEWAY_ID", "gateway01")
-MODBUS_HOST = os.getenv("MODBUS_HOST", "device-simulator")
+MODBUS_HOST = os.getenv("MODBUS_HOST", "modbus-site01")
 MODBUS_PORT = int(os.getenv("MODBUS_PORT", "1502"))
 MODBUS_TIMEOUT_S = float(os.getenv("MODBUS_TIMEOUT_S", "1.0"))
 POLL_INTERVAL_S = float(os.getenv("POLL_INTERVAL_S", "2.0"))
 OFFLINE_AFTER_FAILURES = int(os.getenv("OFFLINE_AFTER_FAILURES", "2"))
 MAX_BACKOFF_S = float(os.getenv("MAX_BACKOFF_S", "10"))
 MQTT_HOST = os.getenv("MQTT_HOST", "mosquitto")
-MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_USER = os.getenv("MQTT_USERNAME", "gateway")
-MQTT_PASSWORD_FILE = os.getenv("MQTT_PASSWORD_FILE", "/run/local-secrets/mqtt_gateway_password")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "8883"))
+MQTT_CA_FILE = os.getenv("MQTT_CA_FILE", "/run/credentials/ca.crt")
+MQTT_PASSWORD_FILE = os.getenv("MQTT_PASSWORD_FILE", "/run/credentials/mqtt_password")
+MQTT_ACCOUNT = f"gateway_{SITE_ID}"  # account and client ID are the same (enforced by the broker)
 HEARTBEAT_FILE = Path(os.getenv("HEARTBEAT_FILE", "/tmp/gateway-heartbeat"))
 AVAILABILITY_TOPIC = f"industrial/{SITE_ID}/{GATEWAY_ID}/availability"
+COMMAND_TOPIC = f"industrial/{SITE_ID}/{GATEWAY_ID}/commands"
+STATE_TOPIC = f"industrial/{SITE_ID}/{GATEWAY_ID}/state"
+DEFAULT_FAULT_DEVICE = "sensor01"
 
 
 def utc_now_iso() -> str:
@@ -53,22 +63,23 @@ def utc_now_iso() -> str:
 
 
 class MqttPublisher:
-    def __init__(self) -> None:
+    def __init__(self, faults: TelemetryFaults) -> None:
+        self.faults = faults
+        self.guard = CommandGuard(SITE_ID, frozenset(SCENARIOS), frozenset(p.device_id for p in PROFILES))
         self.connected = threading.Event()
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                                  client_id=f"{GATEWAY_ID}-{SITE_ID}",
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=MQTT_ACCOUNT,
                                   protocol=mqtt.MQTTv311, clean_session=True)
-        try:
-            password = open(MQTT_PASSWORD_FILE, encoding="utf-8").read().strip()
-            self.client.username_pw_set(MQTT_USER, password)
-        except OSError:
-            log.warning("MQTT password file %s not found; connecting anonymously", MQTT_PASSWORD_FILE)
+        # Verifies the broker certificate chain against the local CA and the host name.
+        self.client.tls_set(ca_certs=MQTT_CA_FILE, cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+        with open(MQTT_PASSWORD_FILE, encoding="utf-8") as fh:
+            self.client.username_pw_set(MQTT_ACCOUNT, fh.read().strip())
         self.client.will_set(AVAILABILITY_TOPIC, self._availability("offline"), qos=1, retain=True)
         self.client.reconnect_delay_set(min_delay=1, max_delay=15)
         # bounded buffer while the broker is unreachable (store-and-forward)
         self.client.max_queued_messages_set(2000)
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
 
     @staticmethod
     def _availability(status: str) -> str:
@@ -90,11 +101,33 @@ class MqttPublisher:
         self.connected.set()
         log.info("MQTT connected to %s:%s", MQTT_HOST, MQTT_PORT, extra={"event": "mqtt_connected"})
         client.publish(AVAILABILITY_TOPIC, self._availability("online"), qos=1, retain=True)
+        client.subscribe(COMMAND_TOPIC, qos=1)
+        self.publish_state()
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties):
         self.connected.clear()
         log.warning("MQTT disconnected (%s); buffering and reconnecting", reason_code,
                     extra={"event": "mqtt_disconnected"})
+
+    def _on_message(self, client, userdata, msg):
+        if msg.retain:
+            log.warning("ignoring retained command message")
+            return
+        try:
+            command = json.loads(msg.payload)
+        except (ValueError, RecursionError):  # includes invalid UTF-8 and absurd nesting
+            log.warning("ignoring malformed command payload")
+            return
+        if handle_command(command, self.faults, self.guard):
+            self.publish_state()
+
+    def publish_state(self) -> None:
+        """Active telemetry faults and the outcome of recent commands (confirmation for the backend)."""
+        recent = list(self.guard.recent)
+        self.client.publish(STATE_TOPIC, json.dumps({
+            "siteId": SITE_ID, "gatewayId": GATEWAY_ID, "faults": self.faults.summary(),
+            "lastCommand": recent[-1] if recent else None, "recentCommands": recent, "timestamp": utc_now_iso(),
+        }), qos=1, retain=True)
 
     def publish(self, topic: str, payload: dict) -> None:
         info = self.client.publish(topic, json.dumps(payload, separators=(",", ":")), qos=1, retain=False)
@@ -102,11 +135,31 @@ class MqttPublisher:
             log.warning("publish to %s failed rc=%s", topic, info.rc)
 
 
+def handle_command(command: object, faults: TelemetryFaults, guard: CommandGuard) -> bool:
+    """Apply one telemetry fault command. Returns False for duplicates (nothing to report)."""
+    result = guard.check(command)
+    if result is None:
+        return False
+    if result == "ok":
+        if command["scenario"] == "reset":
+            faults.reset()
+        else:
+            faults.apply(command["scenario"], command.get("deviceId") or DEFAULT_FAULT_DEVICE)
+        log.info("telemetry fault command applied: %s", command["scenario"], extra={"event": "command_applied"})
+        result = "applied"
+    else:
+        log.warning("command not applied: %s", result, extra={"event": "command_refused"})
+    guard.record(command, result)
+    return True
+
+
 class DevicePoller(threading.Thread):
-    def __init__(self, profile: DeviceProfile, publisher: MqttPublisher, session_id: str, stop: threading.Event):
+    def __init__(self, profile: DeviceProfile, publisher: MqttPublisher, faults: TelemetryFaults, session_id: str,
+                 stop: threading.Event):
         super().__init__(name=f"poll-{profile.device_id}", daemon=True)
         self.profile = profile
         self.publisher = publisher
+        self.faults = faults
         self.session_id = session_id
         self.stop_event = stop
         self.sequence = 0
@@ -125,6 +178,7 @@ class DevicePoller(threading.Thread):
                 self.poll_once()
             except (ModbusException, OSError, ValueError) as exc:
                 delay = self.on_failure(exc)
+                self.publish_telemetry(None)  # held messages are still due while the device is silent
             elapsed = time.monotonic() - started
             self.stop_event.wait(max(0.0, delay - elapsed))
         self.client.close()
@@ -140,7 +194,7 @@ class DevicePoller(threading.Thread):
             raise ModbusException(f"exception response: {rr}")
         metrics = decode_block(p, rr.registers)
         self.sequence += 1
-        self.publisher.publish(self.telemetry_topic, {
+        self.publish_telemetry({
             "schemaVersion": 1,
             "siteId": SITE_ID,
             "deviceId": p.device_id,
@@ -157,6 +211,10 @@ class DevicePoller(threading.Thread):
         self.last_success = time.monotonic()
         if self.online is not True:
             self.set_online(True, "polling ok")
+
+    def publish_telemetry(self, payload: dict | None) -> None:
+        for message in self.faults.process(self.profile.device_id, payload):
+            self.publisher.publish(self.telemetry_topic, message)
 
     def on_failure(self, exc: Exception) -> float:
         self.failures += 1
@@ -192,17 +250,19 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     session_id = uuid.uuid4().hex[:12]
-    publisher = MqttPublisher()
+    faults = TelemetryFaults()
+    publisher = MqttPublisher(faults)
     publisher.start()
-    pollers = [DevicePoller(p, publisher, session_id, stop) for p in PROFILES]
-    log.info("gateway %s starting session %s: %d devices at %s:%s every %.1fs", GATEWAY_ID, session_id,
+    pollers = [DevicePoller(p, publisher, faults, session_id, stop) for p in PROFILES]
+    log.info("gateway %s/%s starting session %s: %d devices at %s:%s every %.1fs", SITE_ID, GATEWAY_ID, session_id,
              len(pollers), MODBUS_HOST, MODBUS_PORT, POLL_INTERVAL_S)
     for poller in pollers:
         poller.start()
     last_summary = time.monotonic()
-    while not stop.wait(2.0):
+    while not stop.wait(5.0):
         if all(t.is_alive() for t in pollers):
             HEARTBEAT_FILE.write_text(str(time.time()))
+        publisher.publish_state()
         if time.monotonic() - last_summary >= 60:
             last_summary = time.monotonic()
             log.info("summary: mqtt=%s online=%s", publisher.connected.is_set(),

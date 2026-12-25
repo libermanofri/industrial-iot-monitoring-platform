@@ -24,7 +24,6 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app
 WORKDIR /srv
 COPY app ./app
 USER app
-EXPOSE 1502
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD python -c "import socket; socket.create_connection(('127.0.0.1', 1502), 2).close()"
+  CMD python -m app.healthcheck
 CMD ["python", "-m", "app.main"]

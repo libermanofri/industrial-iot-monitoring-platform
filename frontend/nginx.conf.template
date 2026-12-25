@@ -1,52 +1,78 @@
 # Served by nginx:1.27-alpine. ${GRAFANA_URL} is substituted at container start
 # (official image /etc/nginx/templates mechanism); nginx variables are left untouched.
+
+# Values used by add_header below. All headers are set once at server level: a location that defines
+# its own add_header would silently drop every inherited security header.
+map $uri $cache_policy {
+    ~^/assets/      "public, max-age=31536000, immutable";
+    default         "no-store";
+}
+map $uri $content_policy {
+    # Swagger UI ships inline scripts and styles; it is reachable for administrators only
+    ~^/swagger      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'";
+    default         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+}
+
 server {
-    listen 8080;
-    server_name _;
+    listen 8443 ssl;
+    http2 on;
+    server_name localhost 127.0.0.1;
     root /usr/share/nginx/html;
     server_tokens off;
+
+    ssl_certificate     /run/credentials/server.crt;
+    ssl_certificate_key /run/credentials/server.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:tls:1m;
+    # A plain http:// request to this port is redirected instead of failing with an error page.
+    error_page 497 =308 https://$http_host$request_uri;
 
     # Docker's embedded DNS. Resolving per request (via a variable) means nginx starts even if the
     # backend is down and follows the backend to its new IP after a container restart.
     resolver 127.0.0.11 valid=10s ipv6=off;
     set $backend http://backend-api:8080;
 
+    # No Strict-Transport-Security: browsers apply it to every port of "localhost", which would break
+    # other local projects (including version 1) that use plain http.
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
     add_header Referrer-Policy same-origin always;
+    add_header Content-Security-Policy $content_policy always;
+    add_header Cache-Control $cache_policy always;
 
-    location /api/ {
-        proxy_pass $backend;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_connect_timeout 3s;
-        proxy_read_timeout 15s;
-    }
+    client_max_body_size 64k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    # Set, not appended: the backend uses these for login throttling and secure cookies, so a client must not control them.
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 15s;
 
-    location /health {
-        proxy_pass $backend;
-    }
+    # Service-to-service endpoint: Alertmanager calls the backend directly on the monitoring network.
+    location /api/integrations/ { return 404; }
+
+    location /api/     { proxy_pass $backend; }
+    location /swagger  { proxy_pass $backend; } # administrators only (checked by the backend)
+    location /openapi/ { proxy_pass $backend; } # administrators only (checked by the backend)
+
+    # Internal endpoints must not look like pages of the single-page application.
+    location = /metrics { return 404; }
+    location /health    { return 404; }
 
     location = /config.js {
         default_type application/javascript;
-        add_header Cache-Control "no-store";
         return 200 'window.__APP_CONFIG__ = { grafanaUrl: "${GRAFANA_URL}" };';
     }
 
-    location = /nginx-health {
-        access_log off;
-        default_type text/plain;
-        return 200 'ok';
-    }
+    location /assets/ { try_files $uri =404; }
+    location /        { try_files $uri /index.html; }
+}
 
-    location /assets/ {
-        add_header Cache-Control "public, max-age=31536000, immutable";
-        try_files $uri =404;
-    }
-
-    location / {
-        add_header Cache-Control "no-cache";
-        try_files $uri /index.html;
-    }
+# Container health check only, never published and not reachable from other containers.
+server {
+    listen 127.0.0.1:8081;
+    access_log off;
+    location = /nginx-health { default_type text/plain; return 200 'ok'; }
+    location / { return 404; }
 }

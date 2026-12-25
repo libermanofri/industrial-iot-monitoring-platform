@@ -1,0 +1,7 @@
+{
+  "sites": [
+    { "siteId": "site01", "name": "Tel Aviv Data Center", "gatewayId": "gateway01" },
+    { "siteId": "site02", "name": "Haifa Data Center", "gatewayId": "gateway02" },
+    { "siteId": "site03", "name": "Beer Sheva Data Center", "gatewayId": "gateway03" }
+  ]
+}

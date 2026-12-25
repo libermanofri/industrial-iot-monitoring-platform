@@ -1,103 +1,198 @@
-name: industrial-iot-monitoring-platform
+name: industrial-iot-monitoring-platform-v2
 
 # Start everything:   docker compose up -d --build
-# Host ports bind to 127.0.0.1 by default (see .env.example to change them).
-# MQTT (1883) and Modbus TCP (1502) stay on the internal Docker network.
+#
+# Only two ports reach the host, both HTTPS and bound to 127.0.0.1 by default:
+#   dashboard + API  https://localhost:3443
+#   Grafana          https://localhost:3444   (administrators)
+# Modbus TCP, MQTT, the plain backend port, Prometheus and Alertmanager stay on internal networks.
+# compose.diagnostics.yaml publishes Prometheus and Alertmanager on demand.
+#
+# Configuration is mounted as directories, not single files: Docker Desktop can fail to restore
+# single-file mounts when it starts containers automatically after a reboot.
+#
+# Adding a site: one entry in deploy/config/sites.json, one simulator + gateway pair and one
+# modbus-<site> network below.
 
 x-logging: &default-logging
   driver: json-file
   options: { max-size: "10m", max-file: "3" }
 
+x-simulator: &simulator
+  build: { context: ./simulator, target: runtime }
+  image: ${IMAGE_PREFIX:-industrial-iot-v2}/device-simulator:local
+  depends_on:
+    mosquitto: { condition: service_healthy }
+  restart: unless-stopped
+  mem_limit: 128m
+  logging: *default-logging
+
+x-gateway: &gateway
+  build: { context: ./gateway, target: runtime }
+  image: ${IMAGE_PREFIX:-industrial-iot-v2}/iot-gateway:local
+  restart: unless-stopped
+  mem_limit: 128m
+  logging: *default-logging
+
+x-simulator-env: &simulator-env
+  MODBUS_PORT: 1502
+  MQTT_HOST: mosquitto
+  MQTT_PORT: 8883
+  MQTT_CA_FILE: /run/credentials/ca.crt
+  MQTT_PASSWORD_FILE: /run/credentials/mqtt_password
+  SIM_SPEED: ${SIM_SPEED:-1.0}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-gateway-env: &gateway-env
+  MODBUS_PORT: 1502
+  POLL_INTERVAL_S: ${POLL_INTERVAL_S:-2.0}
+  MQTT_HOST: mosquitto
+  MQTT_PORT: 8883
+  MQTT_CA_FILE: /run/credentials/ca.crt
+  MQTT_PASSWORD_FILE: /run/credentials/mqtt_password
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
 services:
-  # One-shot job: generate local credentials into a named volume (never in Git).
-  secrets-init:
+  # One-shot job: credentials, broker ACL and local certificates (never in Git, never overwritten).
+  credentials-init:
     image: python:3.12-slim
-    command: ["python", "/scripts/generate_secrets.py"]
+    command: ["python", "/init/initialize.py"]
+    network_mode: none
     volumes:
-      - local-secrets:/secrets
-      - ./infrastructure/secrets/generate_secrets.py:/scripts/generate_secrets.py:ro
+      - credentials:/credentials
+      - ./deploy/init:/init:ro
+      - ./deploy/config:/config:ro
     restart: "no"
     logging: *default-logging
 
   mosquitto:
     image: eclipse-mosquitto:2.0.20
     entrypoint: ["/bin/sh", "/mosquitto/config/entrypoint.sh"]
+    networks: [messaging]
     volumes:
-      - ./infrastructure/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
-      - ./infrastructure/mosquitto/acl:/mosquitto/config/acl:ro
-      - ./infrastructure/mosquitto/entrypoint.sh:/mosquitto/config/entrypoint.sh:ro
+      - ./deploy/mosquitto:/mosquitto/config:ro
       - mosquitto-data:/mosquitto/data
-      - local-secrets:/run/local-secrets:ro
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: mosquitto } }
     depends_on:
-      secrets-init: { condition: service_completed_successfully }
+      credentials-init: { condition: service_completed_successfully }
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
+      test: ["CMD", "/bin/sh", "/mosquitto/config/healthcheck.sh"]
       interval: 10s
-      timeout: 3s
+      timeout: 5s
       retries: 5
-      start_period: 5s
+      start_period: 10s
+      start_interval: 1s
     restart: unless-stopped
     mem_limit: 64m
     logging: *default-logging
 
-  device-simulator:
-    build: { context: ./simulator, target: runtime }
+  # ---- site01: Tel Aviv -------------------------------------------------------------------
+  simulator-site01:
+    <<: *simulator
     environment:
-      SITE_ID: ${SITE_ID:-site01}
-      MODBUS_PORT: 1502
-      MQTT_HOST: mosquitto
-      MQTT_USERNAME: simulator
-      MQTT_PASSWORD_FILE: /run/local-secrets/mqtt_simulator_password
-      SIM_SPEED: ${SIM_SPEED:-1.0}
-      SIM_SEED: ${SIM_SEED:-42}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      <<: *simulator-env
+      SITE_ID: site01
+      SIM_SEED: 42
+      MODBUS_BIND_HOST: modbus-site01
+    networks:
+      messaging:
+      modbus-site01: { aliases: [modbus-site01] }
     volumes:
-      - local-secrets:/run/local-secrets:ro
-    depends_on:
-      mosquitto: { condition: service_healthy }
-    restart: unless-stopped
-    mem_limit: 128m
-    logging: *default-logging
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: simulator_site01 } }
 
-  iot-gateway:
-    build: { context: ./gateway, target: runtime }
+  gateway-site01:
+    <<: *gateway
     environment:
-      SITE_ID: ${SITE_ID:-site01}
+      <<: *gateway-env
+      SITE_ID: site01
       GATEWAY_ID: gateway01
-      MODBUS_HOST: device-simulator
-      MODBUS_PORT: 1502
-      POLL_INTERVAL_S: ${POLL_INTERVAL_S:-2.0}
-      MQTT_HOST: mosquitto
-      MQTT_USERNAME: gateway
-      MQTT_PASSWORD_FILE: /run/local-secrets/mqtt_gateway_password
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MODBUS_HOST: modbus-site01
+    networks: [messaging, modbus-site01]
     volumes:
-      - local-secrets:/run/local-secrets:ro
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: gateway_site01 } }
     depends_on:
       mosquitto: { condition: service_healthy }
-      device-simulator: { condition: service_started }
-    restart: unless-stopped
-    mem_limit: 128m
-    logging: *default-logging
+      simulator-site01: { condition: service_started }
 
+  # ---- site02: Haifa ----------------------------------------------------------------------
+  simulator-site02:
+    <<: *simulator
+    environment:
+      <<: *simulator-env
+      SITE_ID: site02
+      SIM_SEED: 43
+      MODBUS_BIND_HOST: modbus-site02
+    networks:
+      messaging:
+      modbus-site02: { aliases: [modbus-site02] }
+    volumes:
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: simulator_site02 } }
+
+  gateway-site02:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      SITE_ID: site02
+      GATEWAY_ID: gateway02
+      MODBUS_HOST: modbus-site02
+    networks: [messaging, modbus-site02]
+    volumes:
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: gateway_site02 } }
+    depends_on:
+      mosquitto: { condition: service_healthy }
+      simulator-site02: { condition: service_started }
+
+  # ---- site03: Beer Sheva -----------------------------------------------------------------
+  simulator-site03:
+    <<: *simulator
+    environment:
+      <<: *simulator-env
+      SITE_ID: site03
+      SIM_SEED: 44
+      MODBUS_BIND_HOST: modbus-site03
+    networks:
+      messaging:
+      modbus-site03: { aliases: [modbus-site03] }
+    volumes:
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: simulator_site03 } }
+
+  gateway-site03:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      SITE_ID: site03
+      GATEWAY_ID: gateway03
+      MODBUS_HOST: modbus-site03
+    networks: [messaging, modbus-site03]
+    volumes:
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: gateway_site03 } }
+    depends_on:
+      mosquitto: { condition: service_healthy }
+      simulator-site03: { condition: service_started }
+
+  # ---- application ------------------------------------------------------------------------
   backend-api:
     build: { context: ./backend, target: runtime }
+    image: ${IMAGE_PREFIX:-industrial-iot-v2}/backend-api:local
     environment:
       ASPNETCORE_HTTP_PORTS: "8080"
+      Sites__File: /config/sites.json
       Mqtt__Host: mosquitto
-      Mqtt__Port: 1883
+      Mqtt__Port: 8883
       Mqtt__Username: backend
-      Mqtt__PasswordFile: /run/local-secrets/mqtt_backend_password
-      Mqtt__SiteId: ${SITE_ID:-site01}
-      Database__Path: /data/industrial-monitoring.db
+      Mqtt__PasswordFile: /run/credentials/mqtt_password
+      Mqtt__CaFile: /run/credentials/ca.crt
+      Database__Path: /data/industrial-monitoring-v2.db
+      Auth__CredentialsDirectory: /run/credentials
+      Auth__KeysDirectory: /data/keys
       Monitoring__StaleAfterSeconds: ${STALE_AFTER_SECONDS:-10}
       Monitoring__TelemetryRetentionHours: ${TELEMETRY_RETENTION_HOURS:-24}
-      Alertmanager__WebhookTokenFile: /run/local-secrets/alertmanager_webhook_token
+      Alertmanager__WebhookTokenFile: /run/credentials/alertmanager_webhook_token
+    networks: [messaging, web, monitoring]
     volumes:
       - backend-data:/data
-      - local-secrets:/run/local-secrets:ro
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${BACKEND_PORT:-8080}:8080"
+      - ./deploy/config:/config:ro
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: backend } }
     depends_on:
       mosquitto: { condition: service_healthy }
     healthcheck:
@@ -105,25 +200,48 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
-      start_period: 15s
+      start_period: 20s
+      start_interval: 1s
     restart: unless-stopped
     mem_limit: 512m
     logging: *default-logging
 
+  frontend:
+    build: { context: ./frontend, target: runtime }
+    image: ${IMAGE_PREFIX:-industrial-iot-v2}/frontend:local
+    environment:
+      GRAFANA_URL: https://localhost:${GRAFANA_HTTPS_PORT:-3444}
+    networks: [web, edge]
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTPS_PORT:-3443}:8443"
+    volumes:
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: frontend } }
+    depends_on:
+      credentials-init: { condition: service_completed_successfully }
+      backend-api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+      start_interval: 1s
+    restart: unless-stopped
+    mem_limit: 64m
+    logging: *default-logging
+
+  # ---- monitoring -------------------------------------------------------------------------
   prometheus:
     image: prom/prometheus:v2.51.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
-      - --web.enable-lifecycle
-      - --web.external-url=http://localhost:${PROMETHEUS_PORT:-9091}
+      - --web.external-url=http://localhost:${PROMETHEUS_DIAGNOSTICS_PORT:-9191}
+    networks: [monitoring]
     volumes:
-      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./infrastructure/prometheus/rules:/etc/prometheus/rules:ro
+      - ./deploy/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9091}:9090"
     depends_on:
       backend-api: { condition: service_started }
       alertmanager: { condition: service_started }
@@ -132,6 +250,8 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 10s
+      start_interval: 1s
     restart: unless-stopped
     mem_limit: 512m
     logging: *default-logging
@@ -141,77 +261,92 @@ services:
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/alertmanager
-      - --web.external-url=http://localhost:${ALERTMANAGER_PORT:-9094}
+      - --web.external-url=http://localhost:${ALERTMANAGER_DIAGNOSTICS_PORT:-9194}
       - --cluster.listen-address=
+    networks: [monitoring]
     volumes:
-      - ./infrastructure/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./deploy/alertmanager:/etc/alertmanager:ro
       - alertmanager-data:/alertmanager
-      - local-secrets:/run/local-secrets:ro
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${ALERTMANAGER_PORT:-9094}:9093"
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: alertmanager } }
     depends_on:
-      secrets-init: { condition: service_completed_successfully }
+      credentials-init: { condition: service_completed_successfully }
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9093/-/ready"]
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 10s
+      start_interval: 1s
     restart: unless-stopped
     mem_limit: 128m
     logging: *default-logging
 
+  # Fleet-wide data: requires the generated Grafana administrator login (no anonymous access).
   grafana:
     image: grafana/grafana:10.4.2
     environment:
+      GF_SERVER_PROTOCOL: https
+      GF_SERVER_CERT_FILE: /run/credentials/server.crt
+      GF_SERVER_CERT_KEY: /run/credentials/server.key
+      GF_SERVER_ROOT_URL: https://localhost:${GRAFANA_HTTPS_PORT:-3444}/
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/local-secrets/grafana_admin_password
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/credentials/admin_password
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/industrial-overview.json
-      GF_SERVER_ROOT_URL: http://localhost:${GRAFANA_PORT:-3101}/
+    networks: [monitoring, edge]
     volumes:
-      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
-      - local-secrets:/run/local-secrets:ro
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: grafana } }
     ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3101}:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_HTTPS_PORT:-3444}:3000"
     depends_on:
-      secrets-init: { condition: service_completed_successfully }
+      credentials-init: { condition: service_completed_successfully }
       prometheus: { condition: service_started }
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      test: ["CMD", "curl", "-fsS", "--cacert", "/run/credentials/ca.crt", "https://localhost:3000/api/health"]
       interval: 10s
       timeout: 3s
       retries: 5
-      start_period: 20s
+      start_period: 30s
+      start_interval: 2s
     restart: unless-stopped
     mem_limit: 256m
     logging: *default-logging
 
-  frontend:
-    build: { context: ./frontend, target: runtime }
-    environment:
-      GRAFANA_URL: http://localhost:${GRAFANA_PORT:-3101}
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${FRONTEND_PORT:-3100}:8080"
-    depends_on:
-      backend-api: { condition: service_started }
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-    mem_limit: 64m
+  # Read-only MQTT diagnostics, started on demand only:
+  #   docker compose run --rm mqtt-monitor 'industrial/site02/+/telemetry'
+  mqtt-monitor:
+    image: eclipse-mosquitto:2.0.20
+    profiles: [tools]
+    user: "1883:1883"
+    entrypoint: ["/bin/sh", "/tools/mqtt-monitor.sh"]
+    networks: [messaging]
+    volumes:
+      - ./deploy/mosquitto:/tools:ro
+      - { type: volume, source: credentials, target: /run/credentials, read_only: true, volume: { subpath: monitor } }
+    mem_limit: 32m
     logging: *default-logging
 
+networks:
+  # One isolated Modbus segment per site: only that site's simulator and gateway are attached.
+  modbus-site01: { internal: true }
+  modbus-site02: { internal: true }
+  modbus-site03: { internal: true }
+  messaging: { internal: true }   # MQTT over TLS
+  web: { internal: true }         # nginx -> backend
+  monitoring: { internal: true }  # backend <- Prometheus <- Grafana, Alertmanager -> backend
+  edge: {}                        # the only network with published ports
+
 volumes:
-  local-secrets:
+  credentials:
   mosquitto-data:
   backend-data:
   prometheus-data:

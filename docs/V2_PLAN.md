@@ -1,6 +1,6 @@
 # Industrial IoT Monitoring Platform v2 — Delivery plan
 
-**Status** — Planned upgrade from the single-site demo. This document defines scope and acceptance criteria. The README and test report describe verified behavior.
+**Status** — Implemented; see [Delivery status](#delivery-status). This document keeps the approved scope and acceptance criteria. The README and [test report](TEST_RESULTS.md) describe verified behavior.
 
 **Goal** — Give one operations team a fleet view across three independent facilities. A Haifa operator can distinguish a real generator failure from a bad sensor reading. An administrator can trace the response and verify that other sites were unaffected.
 
@@ -82,6 +82,27 @@ Provide `./scripts/verify-v2.sh` as the single verification entry point. Reuse e
 | Regression | Existing physical failures and recovery, service health, frontend build, Prometheus rules, Grafana provisioning and Alertmanager integration still work. |
 
 Add a lightweight GitHub Actions workflow for builds, unit tests and monitoring validation. Update README, architecture, demo guide, setup, API examples and test evidence in English. Capture real screenshots where available. State any remaining gaps.
+
+## Delivery status
+
+Evidence is a check of `./scripts/verify-v2.sh`, recorded in [TEST_RESULTS.md](TEST_RESULTS.md).
+
+| Acceptance area | Status | Evidence |
+|---|---|---|
+| Installation and restart | Verified | Fresh start, `Restart and persistence`, `DatabaseTests`; comparison of the version 1 containers and volumes before and after |
+| Site isolation | Verified | Parallel site scenarios, gateway outage, `SiteIsolationTests` |
+| Access and audit | Verified | `ApiSecurityTests`, acceptance phase `access` and `audit` |
+| Transport | Verified | Acceptance checks `mqtt acl`, `tls`, `network`, `credentials` |
+| Data quality | Verified | All four faults end to end, `TelemetryQualityTests`, `SequenceTests` |
+| Maintenance | Verified | Acceptance checks `maintenance`, `MaintenanceTests` (including restart and expiry while stopped) |
+| Regression | Verified | Eight physical failures, Alertmanager delivery, all Grafana queries, rule tests |
+| GitHub Actions | Prepared | The commands of the workflow were run locally. The workflow itself runs for the first time after a push |
+
+Deviations from the plan:
+
+* The configuration of version 2 lives in `deploy/`. The files in `infrastructure/` belong to version 1 and stay unchanged, because running version 1 containers mount them from the working directory. They can be removed once version 1 has its own checkout ([DATABASE.md](DATABASE.md#version-1)).
+* Prometheus and Alertmanager are not published by default. `compose.diagnostics.yaml` publishes them on request.
+* Two Prometheus rules were added: a growing ingestion queue and skipped samples.
 
 ## Five-minute demo
 
