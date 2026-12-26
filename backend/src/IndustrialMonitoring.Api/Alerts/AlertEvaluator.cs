@@ -1,6 +1,7 @@
 using System.Text.Json;
 using IndustrialMonitoring.Api.Domain;
 using IndustrialMonitoring.Api.Options;
+using IndustrialMonitoring.Api.Processing;
 
 namespace IndustrialMonitoring.Api.Alerts;
 
@@ -20,6 +21,7 @@ public static class AlertTypes
     public const string CameraStreamUnavailable = "CameraStreamUnavailable";
     public const string TelemetryMissing = "TelemetryMissing";
     public const string GatewayOffline = "GatewayOffline";
+    public const string MeasurementInvalid = "MeasurementInvalid";
 
     /// <summary>Alert types derived from a device's telemetry, per device type.</summary>
     public static IReadOnlyList<string> TelemetryDerived(string deviceType) => deviceType switch
@@ -30,6 +32,24 @@ public static class AlertTypes
         "hvac" => [HvacCoolingFailure, HighTemperature],
         "environmental_sensor" => [HighTemperature, SensorFault],
         "ip_camera" => [CameraStreamUnavailable],
+        _ => [],
+    };
+
+    /// <summary>Metrics a telemetry-derived rule needs. Without valid values for all of them it must not decide anything.</summary>
+    public static IReadOnlyList<string> RequiredMetrics(string alertType, string deviceType) => alertType switch
+    {
+        MainsPowerFailure => ["mainsAvailable"],
+        ElectricalOverload => ["overload"],
+        UpsOnBattery => ["onBattery"],
+        UpsBatteryLow => ["batteryPercentage"],
+        UpsOutputOff => ["statusCode"],
+        GeneratorRunning => ["running", "state"],
+        GeneratorStartFailure => ["startFailure"],
+        GeneratorFuelLow => ["fuelLevel"],
+        HvacCoolingFailure => ["coolingActive"],
+        HighTemperature => [deviceType == "hvac" ? "ambientTemperature" : "temperature"],
+        SensorFault => ["available"],
+        CameraStreamUnavailable => ["online", "streamActive"],
         _ => [],
     };
 
@@ -48,11 +68,20 @@ public static class AlertTypes
 /// A condition that should currently have an open alert. <paramref name="Domain"/> overrides the
 /// default correlation domain (e.g. HVAC stopped by lost power belongs to the power incident).
 /// </summary>
-public sealed record AlertCondition(string AlertType, AlertSeverity Severity, string Description, double? Value = null, string? Domain = null);
-
-/// <summary>Read-only view of a device's latest metrics.</summary>
-public sealed record DeviceSnapshot(string DeviceId, string DeviceType, IReadOnlyDictionary<string, JsonElement> Metrics)
+public sealed record AlertCondition(string AlertType, AlertSeverity Severity, string Description, double? Value = null, string? Domain = null)
 {
+    /// <summary>MeasurementInvalid only, see <see cref="MeasurementRecovery"/>.</summary>
+    public string? PendingMetricsJson { get; init; }
+}
+
+/// <summary>The valid metrics of one sample, plus those that failed validation.</summary>
+public sealed record DeviceSnapshot(DeviceKey Key, string DeviceType, IReadOnlyDictionary<string, JsonElement> Metrics)
+{
+    public IReadOnlyDictionary<string, RejectedMetric> Rejected { get; init; } = new Dictionary<string, RejectedMetric>();
+
+    /// <summary>True when every metric the rule depends on is present and valid.</summary>
+    public bool HasEvidenceFor(string alertType) => AlertTypes.RequiredMetrics(alertType, DeviceType).All(Metrics.ContainsKey);
+
     public double? Number(string name) =>
         Metrics.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
 
@@ -155,8 +184,20 @@ public static class AlertEvaluator
                     result.Add(new(AlertTypes.CameraStreamUnavailable, AlertSeverity.Warning, "Camera is online but the video stream is unavailable"));
                 break;
         }
+
+        if (s.Rejected.Count > 0)
+            result.Add(new(AlertTypes.MeasurementInvalid, AlertSeverity.Warning,
+                $"Untrusted reading: {string.Join(", ", s.Rejected.OrderBy(m => m.Key).Take(5).Select(Describe))}. The last good value is kept."));
         return result;
     }
+
+    private static string Describe(KeyValuePair<string, RejectedMetric> metric)
+    {
+        var value = metric.Value.Value.ToString();
+        return $"{Shorten(metric.Key)} = {Shorten(value)} ({metric.Value.Reason})";
+    }
+
+    private static string Shorten(string s) => s.Length <= 32 ? s : s[..32] + "...";
 
     private static void AddTemperature(List<AlertCondition> result, double? temp, string label,
         AlertSeverity? open, AlertRuleOptions r)

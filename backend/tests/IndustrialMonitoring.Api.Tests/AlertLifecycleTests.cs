@@ -33,7 +33,7 @@ public class AlertLifecycleTests : IDisposable
     {
         await Ups(25);
         var id = AllAlerts().Single().Id;
-        var (result, _) = await Alerts.AcknowledgeAsync(id, "tester", Ct);
+        var (result, _) = await Alerts.AcknowledgeAsync("site01", id, "tester", Ct);
         Assert.Equal(AcknowledgeResult.Acknowledged, result);
 
         await Ups(12);
@@ -79,18 +79,18 @@ public class AlertLifecycleTests : IDisposable
     {
         await Ups(25);
         var id = AllAlerts().Single().Id;
-        await Alerts.AcknowledgeAsync(id, null, Ct);
+        await Alerts.AcknowledgeAsync("site01", id, "alice", Ct);
         var alert = AllAlerts().Single();
         Assert.Equal(AlertStatus.Acknowledged, alert.Status);
         Assert.Null(alert.ResolvedAt);
-        Assert.Equal("operator", alert.AcknowledgedBy);
+        Assert.Equal("alice", alert.AcknowledgedBy);
 
         await Ups(80);
         _host.Clock.Advance(TimeSpan.FromSeconds(6));
         await Ups(80);
         Assert.Equal(AlertStatus.Resolved, AllAlerts().Single().Status);
-        Assert.Equal(AcknowledgeResult.AlreadyResolved, (await Alerts.AcknowledgeAsync(id, null, Ct)).Result);
-        Assert.Equal(AcknowledgeResult.NotFound, (await Alerts.AcknowledgeAsync(Guid.NewGuid(), null, Ct)).Result);
+        Assert.Equal(AcknowledgeResult.AlreadyResolved, (await Alerts.AcknowledgeAsync("site01", id, "alice", Ct)).Result);
+        Assert.Equal(AcknowledgeResult.NotFound, (await Alerts.AcknowledgeAsync("site01", Guid.NewGuid(), "alice", Ct)).Result);
     }
 
     [Fact]

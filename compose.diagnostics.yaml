@@ -1,0 +1,15 @@
+# Optional override for infrastructure administrators: publishes the Prometheus and Alertmanager
+# UIs on 127.0.0.1. Both are unauthenticated and show data of ALL sites, which is why the default
+# stack does not expose them.
+#
+#   docker compose -f compose.yaml -f compose.diagnostics.yaml up -d
+#   docker compose up -d                    # removes the ports again
+services:
+  prometheus:
+    networks: [monitoring, edge]
+    ports:
+      - "127.0.0.1:${PROMETHEUS_DIAGNOSTICS_PORT:-9191}:9090"
+  alertmanager:
+    networks: [monitoring, edge]
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_DIAGNOSTICS_PORT:-9194}:9093"

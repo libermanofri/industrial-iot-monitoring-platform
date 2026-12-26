@@ -1,4 +1,4 @@
-"""Device simulator: a Modbus TCP server exposing six simulated field devices.
+"""Device simulator: a Modbus TCP server exposing the six simulated field devices of ONE site.
 
 * One Modbus TCP endpoint (port 1502) with one unit ID per device, like a
   Modbus TCP gateway in front of an RS-485 bus.
@@ -8,6 +8,8 @@
   Modbus -> gateway -> MQTT -> backend path.
 * "device-communication-loss" makes one unit ID stop answering (the client
   sees a timeout), exactly like an unplugged device behind a gateway.
+* The container is attached to the shared messaging network as well, so the Modbus
+  server binds only to the interface of its site's own Modbus network.
 """
 from __future__ import annotations
 
@@ -16,8 +18,9 @@ import json
 import logging
 import os
 import queue
+import socket
+import ssl
 import time
-import uuid
 from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
@@ -25,22 +28,24 @@ from pymodbus.datastore import ModbusDeviceContext, ModbusSequentialDataBlock, M
 from pymodbus.exceptions import NoSuchIdException
 from pymodbus.server import ModbusTcpServer
 
+from .command_guard import CommandGuard
 from .logging_setup import setup_logging
-from .model import SCENARIOS, FacilityModel
+from .model import DEVICE_SCENARIOS, SCENARIOS, FacilityModel
 from .registers import DEVICE_MAPS, DEVICES_BY_ID, encode_device
 
 log = logging.getLogger("simulator")
 
 SITE_ID = os.getenv("SITE_ID", "site01")
+MODBUS_BIND_HOST = os.getenv("MODBUS_BIND_HOST", "127.0.0.1")
 MODBUS_PORT = int(os.getenv("MODBUS_PORT", "1502"))
 MQTT_HOST = os.getenv("MQTT_HOST", "mosquitto")
-MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_USER = os.getenv("MQTT_USERNAME", "simulator")
-MQTT_PASSWORD_FILE = os.getenv("MQTT_PASSWORD_FILE", "/run/local-secrets/mqtt_simulator_password")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "8883"))
+MQTT_CA_FILE = os.getenv("MQTT_CA_FILE", "/run/credentials/ca.crt")
+MQTT_PASSWORD_FILE = os.getenv("MQTT_PASSWORD_FILE", "/run/credentials/mqtt_password")
 SIM_SPEED = float(os.getenv("SIM_SPEED", "1.0"))
 SIM_SEED = int(os.getenv("SIM_SEED", "42"))
 TICK_S = 0.5
-COMMAND_MAX_AGE_S = 60
+MQTT_ACCOUNT = f"simulator_{SITE_ID}"  # account and client ID are the same (enforced by the broker)
 COMMAND_TOPIC = f"industrial/{SITE_ID}/simulator/commands"
 STATE_TOPIC = f"industrial/{SITE_ID}/simulator/state"
 
@@ -69,30 +74,34 @@ def build_context() -> FaultInjectingServerContext:
 
 def write_registers(ctx: FaultInjectingServerContext, model: FacilityModel) -> None:
     for dev in DEVICE_MAPS:
-        block = encode_device(dev, model.values[dev.device_id])
+        block = encode_device(dev, model.measured_values(dev.device_id))
         # bypass the fault-injecting __getitem__: the device keeps "measuring"
         ModbusServerContext.__getitem__(ctx, dev.unit_id).setValues(4, 0, block)
 
 
-def read_secret(path: str) -> str | None:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read().strip()
-    except OSError:
-        return None
+def resolve_bind_address(host: str, attempts: int = 10) -> str:
+    """Address of this container on the Modbus network (the alias exists only there)."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return socket.gethostbyname(host)
+        except OSError:
+            if attempt == attempts:
+                raise
+            time.sleep(1)
+    raise AssertionError("unreachable")
 
 
 class CommandListener:
     """MQTT client (paho network thread) feeding commands into a thread-safe queue."""
 
     def __init__(self) -> None:
-        self.commands: queue.Queue[dict] = queue.Queue()
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                                  client_id=f"simulator-{SITE_ID}-{uuid.uuid4().hex[:6]}",
+        self.commands: queue.Queue[object] = queue.Queue(maxsize=100)
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=MQTT_ACCOUNT,
                                   protocol=mqtt.MQTTv311, clean_session=True)
-        password = read_secret(MQTT_PASSWORD_FILE)
-        if password:
-            self.client.username_pw_set(MQTT_USER, password)
+        # Verifies the broker certificate chain against the local CA and the host name.
+        self.client.tls_set(ca_certs=MQTT_CA_FILE, cert_reqs=ssl.CERT_REQUIRED, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+        with open(MQTT_PASSWORD_FILE, encoding="utf-8") as fh:
+            self.client.username_pw_set(MQTT_ACCOUNT, fh.read().strip())
         self.client.reconnect_delay_set(min_delay=1, max_delay=15)
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
@@ -117,66 +126,53 @@ class CommandListener:
             log.warning("ignoring retained command message")
             return
         try:
-            self.commands.put(json.loads(msg.payload))
-        except (ValueError, UnicodeDecodeError):
+            self.commands.put_nowait(json.loads(msg.payload))
+        except (ValueError, RecursionError):  # includes invalid UTF-8 and absurd nesting
             log.warning("ignoring malformed command payload")
+        except queue.Full:
+            log.warning("command queue full; command dropped")
 
     def publish_state(self, state: dict) -> None:
         self.client.publish(STATE_TOPIC, json.dumps(state), qos=1, retain=True)
 
 
-def handle_command(cmd: dict, model: FacilityModel, ctx: FaultInjectingServerContext,
-                   seen: dict[str, float]) -> dict | None:
-    command_id = str(cmd.get("commandId", ""))
-    scenario = cmd.get("scenario")
-    device_id = cmd.get("deviceId")
-    if not command_id or scenario not in SCENARIOS:
-        log.warning("rejecting invalid command %s", cmd)
-        return {"commandId": command_id, "scenario": scenario, "result": "rejected"}
-    if command_id in seen:  # QoS 1 may redeliver: commands are idempotent by ID
-        log.info("duplicate command %s ignored", command_id)
-        return None
-    seen[command_id] = time.monotonic()
-    try:
-        issued = datetime.fromisoformat(str(cmd.get("issuedAt")).replace("Z", "+00:00"))
-        if (datetime.now(timezone.utc) - issued).total_seconds() > COMMAND_MAX_AGE_S:
-            log.warning("stale command %s ignored", command_id)
-            return {"commandId": command_id, "scenario": scenario, "result": "expired"}
-    except ValueError:
-        return {"commandId": command_id, "scenario": scenario, "result": "rejected"}
-    if scenario == "device-communication-loss":
-        device_id = device_id or "sensor01"
-        if device_id not in DEVICES_BY_ID:
-            return {"commandId": command_id, "scenario": scenario, "result": "rejected"}
-    model.apply_scenario(scenario, device_id)
-    ctx.unreachable = {DEVICES_BY_ID[d].unit_id for d in model.faults.comm_loss}
-    log.info("scenario applied: %s%s", scenario, f" ({device_id})" if device_id else "")
-    return {"commandId": command_id, "scenario": scenario, "deviceId": device_id, "result": "applied"}
+def handle_command(cmd: object, model: FacilityModel, ctx: FaultInjectingServerContext, guard: CommandGuard) -> bool:
+    """Apply one command. Returns False for duplicates (nothing to report)."""
+    result = guard.check(cmd)
+    if result is None:
+        log.info("duplicate command ignored")
+        return False
+    if result == "ok":
+        scenario = cmd["scenario"]
+        # these scenarios act on one device; the others always affect the whole site
+        device_id = (cmd.get("deviceId") or "sensor01") if scenario in DEVICE_SCENARIOS else None
+        model.apply_scenario(scenario, device_id)
+        ctx.unreachable = {DEVICES_BY_ID[d].unit_id for d in model.faults.comm_loss}
+        log.info("scenario applied: %s%s", scenario, f" ({device_id})" if device_id else "")
+        result = "applied"
+    else:
+        log.warning("command not applied: %s", result)
+    guard.record(cmd, result)
+    return True
 
 
 async def simulation_loop(model: FacilityModel, ctx: FaultInjectingServerContext,
-                          listener: CommandListener) -> None:
-    seen: dict[str, float] = {}
-    last_command: dict | None = None
+                          listener: CommandListener, guard: CommandGuard) -> None:
     last_state_pub = 0.0
     last = time.monotonic()
     while True:
         await asyncio.sleep(TICK_S)
         changed = False
         while not listener.commands.empty():
-            result = handle_command(listener.commands.get_nowait(), model, ctx, seen)
-            if result:
-                last_command = {**result, "at": datetime.now(timezone.utc).isoformat()}
-                changed = True
+            changed |= handle_command(listener.commands.get_nowait(), model, ctx, guard)
         now = time.monotonic()
         model.step(now - last)
         last = now
         write_registers(ctx, model)
-        # expire remembered command IDs after 10 minutes
-        for cid in [c for c, ts in seen.items() if now - ts > 600]:
-            del seen[cid]
         if changed or now - last_state_pub >= 5.0:
-            listener.publish_state({**model.state_summary(), "lastCommand": last_command,
+            listener.publish_state({**model.state_summary(), "siteId": SITE_ID,
+                                    "lastCommand": guard.recent[-1] if guard.recent else None,
+                                    "recentCommands": list(guard.recent),
                                     "timestamp": datetime.now(timezone.utc).isoformat()})
             last_state_pub = now
 
@@ -188,10 +184,12 @@ async def main() -> None:
     write_registers(ctx, model)
     listener = CommandListener()
     listener.start()
-    server = ModbusTcpServer(ctx, address=("0.0.0.0", MODBUS_PORT), ignore_missing_devices=True)
-    log.info("Modbus TCP server listening on :%s (units %s), speed x%s", MODBUS_PORT,
+    guard = CommandGuard(SITE_ID, frozenset(SCENARIOS), frozenset(DEVICES_BY_ID))
+    address = resolve_bind_address(MODBUS_BIND_HOST)
+    server = ModbusTcpServer(ctx, address=(address, MODBUS_PORT), ignore_missing_devices=True)
+    log.info("site %s: Modbus TCP server listening on %s:%s only (units %s), speed x%s", SITE_ID, address, MODBUS_PORT,
              [d.unit_id for d in DEVICE_MAPS], SIM_SPEED)
-    await asyncio.gather(server.serve_forever(), simulation_loop(model, ctx, listener))
+    await asyncio.gather(server.serve_forever(), simulation_loop(model, ctx, listener, guard))
 
 
 if __name__ == "__main__":

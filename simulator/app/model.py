@@ -50,6 +50,17 @@ THERMOSTAT_BAND_C = 1.0
 BASE_RH = 45.0
 NOMINAL_V = 230.0
 
+# sensor-out-of-range: readings that fit the register but are physically impossible for the device
+OUT_OF_RANGE_READING = {
+    "ups01": ("batteryPercentage", 150.0),
+    "generator01": ("fuelLevel", 180.0),
+    "hvac01": ("ambientTemperature", 250.0),
+    "panel01": ("voltage", 900.0),
+    "camera01": ("fps", 500.0),
+    "sensor01": ("temperature", 250.0),
+}
+SENSOR_FAULT_DURATION_S = 120.0  # the fault clears itself (wall-clock time, not simulated time)
+
 SCENARIOS = (
     "power-failure",
     "generator-start-failure",
@@ -59,8 +70,10 @@ SCENARIOS = (
     "low-generator-fuel",
     "camera-offline",
     "electrical-overload",
+    "sensor-out-of-range",
     "reset",
 )
+DEVICE_SCENARIOS = frozenset({"device-communication-loss", "sensor-out-of-range"})
 
 
 @dataclass
@@ -73,6 +86,7 @@ class Faults:
     camera_offline: bool = False
     overload: bool = False
     comm_loss: set[str] = field(default_factory=set)
+    sensor_faults: dict[str, float] = field(default_factory=dict)  # device ID -> remaining seconds
 
     def active_scenarios(self) -> list[str]:
         out = []
@@ -92,6 +106,8 @@ class Faults:
             out.append("camera-offline")
         if self.overload:
             out.append("electrical-overload")
+        if self.sensor_faults:
+            out.append("sensor-out-of-range")
         return out
 
 
@@ -145,6 +161,8 @@ class FacilityModel:
             f.camera_offline = True
         elif scenario == "electrical-overload":
             f.overload = True
+        elif scenario == "sensor-out-of-range":
+            f.sensor_faults[device_id or "sensor01"] = SENSOR_FAULT_DURATION_S
         elif scenario == "reset":
             self.reset()
         else:
@@ -170,6 +188,7 @@ class FacilityModel:
         dt = real_dt * self.speed
         self.t += dt
         f = self.faults
+        f.sensor_faults = {d: left - real_dt for d, left in f.sensor_faults.items() if left > real_dt}
         mains_ok = not f.mains_failure
 
         # --- generator controller (automatic start on mains loss)
@@ -320,10 +339,20 @@ class FacilityModel:
                              humidity=rh + 2.0 + self._noise(0.3), available=True),
         }
 
+    def measured_values(self, device_id: str) -> dict[str, float | bool]:
+        """What the device's instruments report. A sensor fault corrupts one reading here, in the
+        measurement path; the physical model itself keeps running normally."""
+        values = self.values[device_id]
+        if device_id in self.faults.sensor_faults:
+            name, reading = OUT_OF_RANGE_READING[device_id]
+            return {**values, name: reading}
+        return values
+
     def state_summary(self) -> dict:
         return {
             "activeScenarios": self.faults.active_scenarios(),
             "communicationLossDevices": sorted(self.faults.comm_loss),
+            "sensorFaultDevices": sorted(self.faults.sensor_faults),
             "mainsAvailable": not self.faults.mains_failure,
             "generatorState": GEN_STATE_NAMES[self.gen_state],
             "upsBatteryPercentage": round(self.battery_pct, 1),

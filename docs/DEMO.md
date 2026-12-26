@@ -1,114 +1,74 @@
-# Technical Demonstration (3–5 minutes)
+# Five-minute demonstration
 
-A repeatable walkthrough of the platform. Every effect you show is produced by the real pipeline: REST command → MQTT → simulator physics → Modbus TCP → gateway → MQTT → backend → UI/Grafana.
+Every effect is produced by the real pipeline: command → MQTT → simulator or gateway → Modbus / MQTT → backend → dashboard.
 
-## Before the demo (2 minutes)
-
-```bash
-docker compose up -d --build        # if not running
-./scripts/smoke-test.sh             # expect "All 31 checks passed."
-./scripts/reset-demo.sh             # clean state: no open alerts
-```
-
-Open three browser tabs:
-
-1. React dashboard: http://localhost:3100 (Overview)
-2. Grafana: http://localhost:3101 ("Industrial IoT – Site Overview", refreshes every 5 s)
-3. Swagger UI: http://localhost:8080/swagger
-
-Optionally, a terminal with live MQTT traffic:
+## Preparation
 
 ```bash
-docker compose exec mosquitto sh -c 'mosquitto_sub -u monitor -P "$(cat /run/local-secrets/mqtt_monitor_password)" -t "industrial/site01/+/telemetry" -v'
+docker compose up -d --build
+./scripts/reset-demo.sh            # waits until no alert is open
+./scripts/show-credentials.sh
 ```
 
-## Step 1: the architecture (30 s)
+Open https://localhost:3443 in one window as `admin`, and in a private window as `operator`.
 
-See the Mermaid diagram in the README. Six simulated devices expose real Modbus registers. A Python gateway polls them every 2 seconds and publishes normalised JSON over MQTT with QoS 1. The C# backend consumes it, stores history in SQLite, evaluates alert rules and exposes REST and Prometheus metrics.
+## 1. One facility fails (60 s) — `admin`
 
-**Expected:** Overview shows 6/6 devices online, power source "Utility mains", 0 critical alerts.
+*Haifa Data Center* → **Simulation Control** → *Generator start failure* → **Trigger**.
 
-## Step 2: show the wire (30 s)
-
-* In the MQTT terminal, point at `sequence`, the UTC `timestamp` and the decoded engineering units.
-* Optionally read raw registers to show the scaling (2306 → 230.6 V):
-
-```bash
-docker compose exec iot-gateway python -c "from pymodbus.client import ModbusTcpClient as C; c=C('device-simulator',port=1502); c.connect(); print(c.read_input_registers(0,count=8,device_id=1).registers)"
-```
-
-## Step 3: power failure (60–90 s)
-
-Simulation Control → **Mains power failure** → Trigger (or `curl -X POST localhost:8080/api/simulation/power-failure`).
-
-| Time | Expected |
+| Look at | Expected |
 |---|---|
-| 0–3 s | Power source "UPS battery"; **MainsPowerFailure (Critical)**, **UpsOnBattery (Warning)**, HVAC cooling stopped (no power) |
-| ~10 s | Generator "running", source "Generator", panel voltage back at ~229 V; GeneratorRunning (Information) |
-| ~20 s | UpsOnBattery and HvacCoolingFailure auto-resolve (5 s recovery delay); battery recharging |
-| Grafana | Voltage panel shows the drop to 0 V and the generator ramp; UPS battery dip; mains stat turns red "FAILED" |
+| Feedback line | *Submitted*, then *Applied* after about a second, with the command ID |
+| **Fleet** after ~5 s | Haifa *Critical*, power source *UPS battery*, battery falling. Tel Aviv and Beer Sheva stay *Healthy* |
+| Haifa → **Alerts & Incidents** → *Incidents* | One *Power supply disruption* with all related alerts |
+| ~12 s | `GeneratorStartFailure` (Critical); without it, the generator would take the load now |
 
-Then:
+**Point:** three sites use identical device IDs, yet state, alerts and incidents never mix.
 
-* **Alerts & Incidents → Active:** press **Acknowledge** on MainsPowerFailure. It changes to *Acknowledged* but stays open: acknowledging never resolves the fault.
-* **Incidents tab:** one "Power supply disruption" incident correlating the alerts.
+## 2. Different people, different rights (45 s) — `operator`
 
-## Step 4: escalation (optional, 90 s)
+| Do | Expected |
+|---|---|
+| Look at **Fleet** | Only Haifa. The totals count 6 devices, not 18 |
+| Change the address to `#/sites/site01/overview` | Refused; the API answers 403 |
+| **Alerts & Incidents** → **Acknowledge** on `MainsPowerFailure` | Shows *by operator*; the alert stays open, because the fault still exists |
 
-Trigger **Generator start failure** (after a reset). The generator fails to crank, so the UPS keeps discharging and the room heats.
+**Point:** the backend decides, not the menu.
 
-**Expected:** GeneratorStartFailure (Critical). UpsBatteryLow appears as Warning at about 65 s and **escalates to Critical** at about 80 s. It is the same alert (same ID), with the escalation recorded in the event log.
+## 3. Failure or bad sensor? (45 s) — `admin`, Haifa
 
-## Step 5: communication loss (45 s)
+**Simulation Control** → *Sensor out of range* for `sensor01`, then **Devices** → *Environmental Sensor*.
 
-Trigger **Device communication loss** for `sensor01`.
+**Expected:** the temperature tile shows the last good value, and below it *Invalid: 250 (out of range)* with the time of the last good reading. The alert is `MeasurementInvalid`, not `HighTemperature`. The device itself stays *Live*.
 
-**Expected:** within ~10–12 s the device shows **Offline**, a **TelemetryMissing (Critical)** alert appears, the device detail shows "last known values" (greyed), and Grafana's connectivity timeline turns red for sensor01. The gateway log shows Modbus timeouts for that unit only, while the other five devices keep reporting:
+**Point:** validity, freshness and danger are three different questions.
 
-```bash
-docker compose logs --since 1m iot-gateway | grep sensor01
-```
+## 4. Duplicates and gaps (45 s) — `admin`, Tel Aviv
 
-## Step 6: recovery (45 s)
+Switch the site with the selector. Trigger *Duplicate telemetry* for `ups01` and *Missing samples* for `sensor01`, then open **Telemetry Health**.
 
-Press **Reset to normal operation**.
+**Expected:** *Duplicates* rises by one for every sample of `ups01`, while its message rate stays 0.5/s: each sample is stored once. *Gaps* rises for `sensor01` every six seconds. Nobody sets these counters; the backend detects the faults from session and sequence numbers.
 
-**Expected:** sensor01 is back online within ~2 s. Battery and temperature recover gradually, alerts resolve automatically, and incidents close with durations. The **Alert history** tab shows start, acknowledgement, resolution and duration.
+## 5. Maintenance and audit (75 s) — `admin`, Beer Sheva
 
-## Step 7: resilience (optional, 60 s)
+1. **Devices** → `sensor01` → 1 minute, reason *Replace probe* → **Start maintenance**.
+2. **Simulation Control** → *Device communication loss* for `sensor01`, and *Camera offline*.
+3. **Alerts & Incidents**: only the camera alert appears. The *Event log* shows the expected outage of the sensor.
+4. After the minute, `TelemetryMissing` appears, because the outage persists.
+5. **Audit Log**: every step with user, site and command ID; commands appear as *Submitted* and *Confirmed*.
 
-```bash
-docker compose restart mosquitto     # broker outage
-```
-
-**Expected:** MQTT pills turn red briefly, then the backend and gateway reconnect automatically and telemetry resumes. There are no false "TelemetryMissing" alerts, because stale alerts are suppressed while the backend itself is disconnected.
-
-## Step 8: platform alerting with Prometheus and Alertmanager (optional, 90 s)
-
-```bash
-docker compose stop iot-gateway       # simulate an edge gateway failure
-```
-
-**Expected:**
-1. The backend raises GatewayOffline and the dashboard's Gateway pill turns red.
-2. After about 30 s, Prometheus (http://localhost:9091/alerts) shows **IotGatewayOffline** plus six **DeviceOffline** alerts firing.
-3. Alertmanager (http://localhost:9094) shows the six DeviceOffline alerts as **suppressed** (inhibited by the root cause). Only IotGatewayOffline is delivered, and it appears in **Alerts & Incidents → Event log** with category `Prometheus`.
-
-Why two layers: equipment alerts live in the backend (they need acknowledgement, incidents and history); Prometheus watches the pipeline from outside, because a failing component cannot report its own failure.
-
-```bash
-docker compose start iot-gateway      # recovery: alerts resolve, resolution is logged
-```
-
-## Fully automated alternative
-
-```bash
-./scripts/demo.sh            # guided, press Enter between steps
-DEMO_AUTO=1 ./scripts/demo.sh
-```
-
-## Reset after the demo
+## Clean up
 
 ```bash
 ./scripts/reset-demo.sh
 ```
+
+## More to show
+
+| Topic | How |
+|---|---|
+| Site outage | `docker compose stop gateway-site03`: Beer Sheva becomes *Offline*, the others stay *Healthy*. In Grafana, `IotGatewayOffline` fires after 30 s and suppresses six `DeviceOffline` alerts. `docker compose start gateway-site03` recovers it |
+| Old data is not live | *Delayed telemetry* for `hvac01`: samples keep arriving (*Late* rises), but the device becomes *Stale* and offline |
+| Data on the wire | `docker compose run --rm mqtt-monitor 'industrial/site02/ups01/telemetry'` |
+| Broker outage | `docker compose restart mosquitto`: the MQTT indicator turns red for a few seconds and all sites become *Unknown* or *Offline*, never *Healthy*. Everything reconnects by itself, the sites are *Healthy* again after about 20 s, and no alert is raised |
+| Terminal version | `./scripts/demo.sh` |

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The same Docker build stages as ./scripts/run-unit-tests.sh, one job per suite.
+  test:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [simulator, gateway, backend, frontend, rules]
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/run-unit-tests.sh ${{ matrix.suite }}
+
+  configuration:
+    name: compose configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: The isolation check itself detects every kind of violation
+        run: python3 tests/config/test_compose_isolation.py
+      - name: Resolved configuration is valid and isolated
+        run: |
+          docker compose -f compose.yaml -f compose.diagnostics.yaml config -q
+          docker compose config --format json | python3 scripts/check-compose-isolation.py
+      - name: Credentials and certificates can be generated twice without changes
+        run: |
+          init() { docker compose run --rm credentials-init; }
+          sums() { docker compose run --rm --entrypoint sh credentials-init -c 'find /credentials -type f | sort | xargs sha256sum'; }
+          init && sums > first && init && sums > second && diff first second
+          docker compose down -v
+      - name: Shared command validation is identical in both services
+        run: cmp simulator/app/command_guard.py gateway/app/command_guard.py

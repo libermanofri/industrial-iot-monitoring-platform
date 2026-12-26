@@ -6,6 +6,7 @@
 *.pem
 *.key
 *.pfx
+*.crt
 private/
 secrets/
 !infrastructure/secrets/

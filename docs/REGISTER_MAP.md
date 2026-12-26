@@ -1,6 +1,6 @@
 # Modbus TCP Register Map
 
-All simulated devices sit behind **one Modbus TCP endpoint**, `device-simulator:1502`, which is internal to the Docker network. Each device has its own **unit ID**, the way RS-485 field devices behind a Modbus TCP gateway would.
+Every site has **one Modbus TCP endpoint**, `modbus-<site>:1502`, reachable only from the gateway of that site. The six devices behind it are addressed by **unit ID**, like RS-485 field devices behind a Modbus TCP gateway. The map is identical in all sites.
 
 * Function code **0x04 Read Input Registers** is used for all telemetry (read-only measurements).
 * Addresses are **0-based protocol addresses**. The "Ref" column shows conventional 3xxxx notation.
@@ -73,13 +73,28 @@ All simulated devices sit behind **one Modbus TCP endpoint**, `device-simulator:
 | 1 | 30002 | humidity | uint16 | 10 | % RH | |
 | 2 | 30003 | available | bool | | | Sensor self-diagnostic OK |
 
+## Sensor fault readings
+
+The scenario `sensor-out-of-range` replaces one reading per device with a value that fits the register but is physically impossible. The backend must reject it ([valid ranges](TELEMETRY_QUALITY.md#validity)).
+
+| Unit | Register | Reported value | Raw |
+|---|---|---|---|
+| 1 | batteryPercentage | 150 % | 1500 |
+| 2 | fuelLevel | 180 % | 1800 |
+| 3 | ambientTemperature | 250 °C | 2500 |
+| 4 | voltage | 900 V | 9000 |
+| 5 | fps | 500 | 5000 |
+| 6 | temperature | 250 °C | 2500 |
+
 ## Reading a register yourself
 
 ```bash
-docker compose exec iot-gateway python -c "
+docker compose exec gateway-site02 python -c "
 from pymodbus.client import ModbusTcpClient
-c = ModbusTcpClient('device-simulator', port=1502); c.connect()
+c = ModbusTcpClient('modbus-site02', port=1502); c.connect()
 print(c.read_input_registers(0, count=8, device_id=1).registers)   # ups01
 "
 # e.g. [2306, 2301, 1000, 446, 40, 0, 1, 0] -> 230.6 V in, 230.1 V out, 100.0 %, 44.6 % load, 40 min ...
 ```
+
+The same command with `modbus-site01` fails: the gateway of Haifa cannot reach the devices of Tel Aviv.

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Severity } from "../api";
+import type { Freshness, PowerSource, Severity, SiteHealth } from "../api";
 
 export function Card({ title, actions, children, className = "" }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
@@ -48,6 +48,24 @@ export function SeverityBadge({ severity }: { severity: Severity }) {
 export function DeviceStatus({ status }: { status: "online" | "offline" | "unknown" }) {
   return <Pill tone={status === "online" ? "ok" : status === "offline" ? "crit" : "neutral"}>{status === "online" ? "Online" : status === "offline" ? "Offline" : "Unknown"}</Pill>;
 }
+
+const healthTones: Record<SiteHealth, Tone> = { Healthy: "ok", Warning: "warn", Critical: "crit", Offline: "crit", Unknown: "neutral" };
+
+export function HealthPill({ health }: { health: SiteHealth }) {
+  return <Pill tone={healthTones[health]}>{health}</Pill>;
+}
+
+export function FreshnessPill({ freshness }: { freshness: Freshness }) {
+  return <Pill tone={freshness === "Live" ? "ok" : freshness === "Stale" ? "crit" : "neutral"}>{freshness}</Pill>;
+}
+
+export const powerSources: Record<PowerSource, { text: string; tone: Tone }> = {
+  mains: { text: "Utility mains", tone: "ok" },
+  generator: { text: "Generator", tone: "warn" },
+  "ups-battery": { text: "UPS battery", tone: "crit" },
+  none: { text: "No supply", tone: "crit" },
+  unknown: { text: "Unknown", tone: "neutral" },
+};
 
 export function Kpi({ label, value, unit, tone = "neutral", hint }: { label: string; value: ReactNode; unit?: string; tone?: Tone; hint?: ReactNode }) {
   const accent: Record<Tone, string> = {

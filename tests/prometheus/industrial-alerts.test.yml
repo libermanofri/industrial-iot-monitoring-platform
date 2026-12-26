@@ -1,7 +1,7 @@
 # Unit tests for the Prometheus alerting rules: promtool test rules
 # Series use the exact label shapes the backend exports (e.g. lowercase severity).
 rule_files:
-  - ../../infrastructure/prometheus/rules/industrial-alerts.yml
+  - ../../deploy/prometheus/rules/industrial-alerts.yml
 
 evaluation_interval: 5s
 
@@ -9,9 +9,9 @@ tests:
   - name: critical site alerts are forwarded after 15 s
     interval: 5s
     input_series:
-      - series: 'industrial_active_alerts{job="backend-api",severity="critical"}'
+      - series: 'industrial_active_alerts{job="backend-api",severity="critical",site_id="site02"}'
         values: '0 0 2x12'
-      - series: 'industrial_active_alerts{job="backend-api",severity="warning"}'
+      - series: 'industrial_active_alerts{job="backend-api",severity="warning",site_id="site01"}'
         values: '3x14'
     alert_rule_test:
       - eval_time: 20s
@@ -20,10 +20,10 @@ tests:
       - eval_time: 30s
         alertname: SiteCriticalAlertsOpen
         exp_alerts:
-          - exp_labels: { job: backend-api, severity: critical, layer: site }
+          - exp_labels: { job: backend-api, site_id: site02, severity: critical, layer: site }
             exp_annotations:
-              summary: "2 critical site alert(s) open in the backend alert engine"
-              description: "Open the dashboard Alerts page for details, acknowledgement and incident correlation."
+              summary: "site02: 2 critical alert(s) open in the backend alert engine"
+              description: "Open the Alerts page of the site for details, acknowledgement and incident correlation."
       - eval_time: 60s
         alertname: SiteWarningsUnresolved   # only after 10 minutes
         exp_alerts: []
@@ -31,10 +31,17 @@ tests:
   - name: an offline device fires after 30 s, a recovered one stops
     interval: 5s
     input_series:
-      - series: 'industrial_device_online{device_id="sensor01",device_type="environmental_sensor",job="backend-api"}'
+      - series: 'industrial_device_online{device_id="sensor01",device_type="environmental_sensor",job="backend-api",site_id="site01"}'
         values: '1 1 0x10 1x5'
-      - series: 'industrial_device_online{device_id="ups01",device_type="ups",job="backend-api"}'
+      - series: 'industrial_device_online{device_id="ups01",device_type="ups",job="backend-api",site_id="site01"}'
         values: '1x17'
+      # the same device ID in another site is offline too, but in planned maintenance
+      - series: 'industrial_device_online{device_id="sensor01",device_type="environmental_sensor",job="backend-api",site_id="site02"}'
+        values: '0x17'
+      - series: 'industrial_device_maintenance{device_id="sensor01",job="backend-api",site_id="site02"}'
+        values: '1x17'
+      - series: 'industrial_device_maintenance{device_id="sensor01",job="backend-api",site_id="site01"}'
+        values: '0x17'
     alert_rule_test:
       - eval_time: 25s
         alertname: DeviceOffline
@@ -42,10 +49,10 @@ tests:
       - eval_time: 45s
         alertname: DeviceOffline
         exp_alerts:
-          - exp_labels: { device_id: sensor01, device_type: environmental_sensor, job: backend-api, severity: warning, layer: devices }
+          - exp_labels: { site_id: site01, device_id: sensor01, device_type: environmental_sensor, job: backend-api, severity: warning, layer: devices }
             exp_annotations:
-              summary: "sensor01 (environmental_sensor) is not delivering telemetry"
-              description: "The backend raised a TelemetryMissing alert for this device; see the Alerts page."
+              summary: "site01: sensor01 (environmental_sensor) is not delivering telemetry"
+              description: "The backend raised a TelemetryMissing alert for this device; see the Alerts page of the site."
       - eval_time: 80s
         alertname: DeviceOffline
         exp_alerts: []
@@ -55,8 +62,10 @@ tests:
     input_series:
       - series: 'up{job="backend-api",instance="backend-api:8080"}'
         values: '1 1 0x10'
-      - series: 'industrial_gateway_online{gateway_id="gateway01",job="backend-api"}'
+      - series: 'industrial_gateway_online{gateway_id="gateway01",job="backend-api",site_id="site01"}'
         values: '1 0x10'
+      - series: 'industrial_gateway_online{gateway_id="gateway02",job="backend-api",site_id="site02"}'
+        values: '1x11'
     alert_rule_test:
       - eval_time: 45s
         alertname: BackendApiDown
@@ -68,16 +77,18 @@ tests:
       - eval_time: 45s
         alertname: IotGatewayOffline
         exp_alerts:
-          - exp_labels: { gateway_id: gateway01, job: backend-api, severity: critical, layer: platform }
+          - exp_labels: { site_id: site01, gateway_id: gateway01, job: backend-api, severity: critical, layer: platform }
             exp_annotations:
-              summary: "IoT gateway gateway01 is offline"
-              description: "The gateway's MQTT availability (Last Will) reports offline: no field device is being polled."
+              summary: "site01: IoT gateway gateway01 is offline"
+              description: "The gateway's MQTT availability (Last Will) reports offline: no device of this site is being polled."
 
   - name: telemetry stall needs a flat counter for 1 min plus 1 min pending
     interval: 5s
     input_series:
-      - series: 'industrial_telemetry_messages_total{device_type="ups",job="backend-api"}'
+      - series: 'industrial_telemetry_messages_total{device_type="ups",job="backend-api",site_id="site03"}'
         values: '0+5x24 120x40'   # 2 min of traffic, then nothing
+      - series: 'industrial_telemetry_messages_total{device_type="ups",job="backend-api",site_id="site01"}'
+        values: '0+5x64'          # another site keeps reporting and must not hide the stall
     alert_rule_test:
       - eval_time: 2m30s
         alertname: TelemetryPipelineStalled
@@ -85,7 +96,26 @@ tests:
       - eval_time: 4m30s
         alertname: TelemetryPipelineStalled
         exp_alerts:
-          - exp_labels: { severity: critical, layer: platform }
+          - exp_labels: { site_id: site03, severity: critical, layer: platform }
             exp_annotations:
-              summary: "No telemetry accepted by the backend for over a minute"
-              description: "The backend is up but the gateway -> MQTT -> backend pipeline delivers nothing."
+              summary: "site03: no telemetry accepted for over a minute"
+              description: "The backend is up but the gateway -> MQTT -> backend pipeline of this site delivers nothing."
+
+  - name: skipped samples are reported per device
+    interval: 5s
+    input_series:
+      - series: 'industrial_telemetry_missing_samples_total{device_id="sensor01",job="backend-api",site_id="site02"}'
+        values: '0x5 1+1x9 10x40'
+      - series: 'industrial_telemetry_missing_samples_total{device_id="ups01",job="backend-api",site_id="site02"}'
+        values: '3x55'
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: TelemetrySequenceGaps
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: TelemetrySequenceGaps
+        exp_alerts:
+          - exp_labels: { site_id: site02, device_id: sensor01, severity: warning, layer: devices }
+            exp_annotations:
+              summary: "site02: sensor01 skipped 10 samples in 5 min"
+              description: "Sequence numbers are missing: messages were lost, dropped or rejected, or they may still arrive late."

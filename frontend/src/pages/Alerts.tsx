@@ -1,17 +1,17 @@
 import { useState } from "react";
-import { api, type Alert } from "../api";
+import type { Alert, SiteApi } from "../api";
 import { Button, Card, Empty, ErrorBanner, Loading, Pill, SeverityBadge, Table, td, th, severityTone } from "../components/ui";
 import { fmtDateTime, fmtDuration } from "../format";
 import { usePolling } from "../usePolling";
 
 type Tab = "active" | "history" | "incidents" | "events";
-const DEVICES = ["ups01", "generator01", "hvac01", "panel01", "camera01", "sensor01", "gateway01"];
+const DEVICES = ["ups01", "generator01", "hvac01", "panel01", "camera01", "sensor01"];
 
 function StatusPill({ a }: { a: Alert }) {
   return <Pill tone={a.status === "Active" ? severityTone(a.severity) : a.status === "Acknowledged" ? "info" : "ok"}>{a.status}</Pill>;
 }
 
-export function Alerts() {
+export function Alerts({ calls, gatewayId, canOperate }: { calls: SiteApi; gatewayId: string; canOperate: boolean }) {
   const [tab, setTab] = useState<Tab>("active");
   const [severity, setSeverity] = useState("");
   const [deviceId, setDeviceId] = useState("");
@@ -43,29 +43,29 @@ export function Alerts() {
             </label>
             <label className="flex items-center gap-2 text-slate-400">Device
               <select value={deviceId} onChange={(e) => setDeviceId(e.target.value)} className="rounded-md border border-edge bg-panel px-2 py-1 text-slate-200">
-                <option value="">All</option>{DEVICES.map((d) => <option key={d}>{d}</option>)}
+                <option value="">All</option>{[...DEVICES, gatewayId].map((d) => <option key={d}>{d}</option>)}
               </select>
             </label>
           </div>
         )}
       </div>
-      {tab === "active" && <ActiveAlerts severity={severity} deviceId={deviceId} />}
-      {tab === "history" && <AlertHistory severity={severity} deviceId={deviceId} />}
-      {tab === "incidents" && <Incidents />}
-      {tab === "events" && <Events />}
+      {tab === "active" && <ActiveAlerts calls={calls} canOperate={canOperate} severity={severity} deviceId={deviceId} />}
+      {tab === "history" && <AlertHistory key={`${severity}/${deviceId}`} calls={calls} severity={severity} deviceId={deviceId} />}
+      {tab === "incidents" && <Incidents calls={calls} />}
+      {tab === "events" && <Events calls={calls} />}
     </div>
   );
 }
 
-function ActiveAlerts({ severity, deviceId }: { severity: string; deviceId: string }) {
-  const alerts = usePolling((s) => api.activeAlerts(severity, deviceId, s), 2000, [severity, deviceId]);
+function ActiveAlerts({ calls, canOperate, severity, deviceId }: { calls: SiteApi; canOperate: boolean; severity: string; deviceId: string }) {
+  const alerts = usePolling((s) => calls.activeAlerts(severity, deviceId, s), 2000, [severity, deviceId]);
   const [busy, setBusy] = useState<string>();
   const [message, setMessage] = useState<string>();
 
   const acknowledge = async (a: Alert) => {
     setBusy(a.id);
     try {
-      await api.acknowledge(a.id);
+      await calls.acknowledge(a.id);
       setMessage(`Acknowledged ${a.alertType} on ${a.deviceId}. It stays open until the condition clears.`);
       alerts.refresh();
     } catch (e) {
@@ -94,7 +94,7 @@ function ActiveAlerts({ severity, deviceId }: { severity: string; deviceId: stri
                 <td className={`${td} num text-slate-300`}>{fmtDateTime(a.triggeredAt)}</td>
                 <td className={`${td} num`}>{fmtDuration(a.durationSeconds)}</td>
                 <td className={`${td} text-right`}>
-                  {a.status === "Active" && <Button onClick={() => acknowledge(a)} disabled={busy === a.id}>{busy === a.id ? "…" : "Acknowledge"}</Button>}
+                  {canOperate && a.status === "Active" && <Button onClick={() => acknowledge(a)} disabled={busy === a.id}>{busy === a.id ? "…" : "Acknowledge"}</Button>}
                 </td>
               </tr>
             ))}
@@ -105,9 +105,9 @@ function ActiveAlerts({ severity, deviceId }: { severity: string; deviceId: stri
   );
 }
 
-function AlertHistory({ severity, deviceId }: { severity: string; deviceId: string }) {
+function AlertHistory({ calls, severity, deviceId }: { calls: SiteApi; severity: string; deviceId: string }) {
   const [page, setPage] = useState(1);
-  const history = usePolling((s) => api.alertHistory(severity, deviceId, page, s), 5000, [severity, deviceId, page]);
+  const history = usePolling((s) => calls.alertHistory(severity, deviceId, page, s), 5000, [severity, deviceId, page]);
   if (history.loading && !history.data) return <Loading />;
   const data = history.data;
   const pages = data ? Math.max(1, Math.ceil(data.totalCount / data.pageSize)) : 1;
@@ -141,8 +141,8 @@ function AlertHistory({ severity, deviceId }: { severity: string; deviceId: stri
   );
 }
 
-function Incidents() {
-  const incidents = usePolling((s) => api.incidents(1, s), 3000);
+function Incidents({ calls }: { calls: SiteApi }) {
+  const incidents = usePolling((s) => calls.incidents(1, s), 3000);
   const [open, setOpen] = useState<string>();
   if (incidents.loading && !incidents.data) return <Loading />;
   const list = incidents.data?.items ?? [];
@@ -189,8 +189,8 @@ function Incidents() {
   );
 }
 
-function Events() {
-  const events = usePolling((s) => api.events(s), 3000);
+function Events({ calls }: { calls: SiteApi }) {
+  const events = usePolling((s) => calls.events(s), 3000);
   if (events.loading && !events.data) return <Loading />;
   const list = events.data?.items ?? [];
   return (
